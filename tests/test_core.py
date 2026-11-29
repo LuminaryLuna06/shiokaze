@@ -91,12 +91,12 @@ class TestPipelineHelpers(unittest.TestCase):
         ordered = _sort_manga_rtl([b_left, b_bottom, b_right])
         self.assertEqual([b.jp_text for b in ordered], ["右", "左", "下"])
 
-    def test_yolo_and_manga_ocr_end_to_end(self) -> None:
-        # Draw a realistic manga panel with a white speech bubble containing Japanese text
-        img = Image.new("RGB", (600, 600), (210, 210, 215))
+    def test_detector_and_manga_ocr_end_to_end(self) -> None:
+        # Draw a panel containing a white bubble AND floating Japanese text outside the bubble
+        img = Image.new("RGB", (700, 600), (225, 225, 230))
         draw = ImageDraw.Draw(img)
-        draw.rectangle([20, 20, 580, 580], outline=(30, 30, 30), width=4)
-        draw.ellipse([160, 110, 440, 390], fill=(255, 255, 255), outline=(10, 10, 10), width=5)
+        draw.rectangle([20, 20, 680, 580], outline=(30, 30, 30), width=4)
+        draw.ellipse([320, 70, 620, 350], fill=(255, 255, 255), outline=(10, 10, 10), width=5)
 
         font_candidates = [
             "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
@@ -111,7 +111,8 @@ class TestPipelineHelpers(unittest.TestCase):
         if jp_font is None:
             self.skipTest("No Japanese system font found for synthetic bubble rendering.")
 
-        draw.text((240, 200), "大丈夫\nですか", fill=(10, 10, 10), font=jp_font)
+        draw.text((400, 165), "大丈夫\nですか", fill=(10, 10, 10), font=jp_font)
+        draw.text((80, 380), "えっ！？", fill=(15, 15, 15), font=jp_font)
 
         pipe = BubblePipeline()
         bubbles = pipe.detect_and_ocr(img, origin=(100, 50), confidence=0.25)
@@ -120,14 +121,6 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertGreater(bubbles[0].x, 100)
         self.assertGreater(bubbles[0].y, 50)
         self.assertEqual(bubbles[0].fg_rgb, (20, 20, 20))
-        # Verify polygon coordinates lie inside the bubble's own bounding box (not shifted)
-        if bubbles[0].polygon:
-            xs = [px for px, _ in bubbles[0].polygon]
-            ys = [py for _, py in bubbles[0].polygon]
-            self.assertGreaterEqual(min(xs), bubbles[0].x - 2)
-            self.assertLessEqual(max(xs), bubbles[0].x + bubbles[0].w + 2)
-            self.assertGreaterEqual(min(ys), bubbles[0].y - 2)
-            self.assertLessEqual(max(ys), bubbles[0].y + bubbles[0].h + 2)
 
 
 if __name__ == "__main__":

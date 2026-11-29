@@ -24,7 +24,6 @@ dependencies = [
     "torch",
     "torchvision",
     "transformers>=4.40",
-    "ultralytics>=8.3",
 ]
 
 [project.scripts]

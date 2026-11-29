@@ -24,7 +24,9 @@ class BubbleOverlayItem:
     fg_rgb: tuple[int, int, int]
     text: str
     jp_text: str = ""
-    polygon: list[tuple[float, float]] | None = None  # screen-space polygon points
+    is_free_text: bool = False
+    is_oval: bool = False
+    polygon: list[tuple[float, float]] | None = None  # optional screen-space polygon points
 
 
 def load_preferred_font_family(fallback: str = "Arial") -> str:
@@ -96,19 +98,18 @@ class BubbleOverlay(QWidget):
 
     @staticmethod
     def _build_bubble_path(item: BubbleOverlayItem, ox: int, oy: int) -> QPainterPath:
-        """Build the exact opaque fill path for a speech bubble in overlay coordinates."""
+        """Build the exact opaque fill path for a speech bubble or text block."""
         path = QPainterPath()
         if item.polygon and len(item.polygon) >= 3:
             poly = QPolygonF([QPointF(px - ox, py - oy) for px, py in item.polygon])
             path.addPolygon(poly)
+        elif item.is_oval:
+            rect = QRectF(item.x - ox, item.y - oy, item.w, item.h)
+            path.addEllipse(rect)
         else:
-            lx = item.x - ox
-            ly = item.y - oy
-            pad_x = max(2.0, item.w * 0.04)
-            pad_y = max(2.0, item.h * 0.04)
-            inner = QRectF(lx, ly, item.w, item.h).adjusted(pad_x, pad_y, -pad_x, -pad_y)
-            radius = min(18.0, inner.width() * 0.25, inner.height() * 0.25)
-            path.addRoundedRect(inner, radius, radius)
+            rect = QRectF(item.x - ox, item.y - oy, item.w, item.h)
+            radius = min(8.0, rect.width() * 0.14, rect.height() * 0.14)
+            path.addRoundedRect(rect, radius, radius)
         return path
 
     @staticmethod
@@ -128,8 +129,25 @@ class BubbleOverlay(QWidget):
         return all(path.contains(pt) for pt in points)
 
     @classmethod
-    def _inscribed_box(cls, path: QPainterPath) -> QRectF:
-        """Find the largest axis-aligned interior box inside `path` (handles ovals and conjoined bubbles)."""
+    def _inscribed_box(
+        cls,
+        path: QPainterPath,
+        item: BubbleOverlayItem | None = None,
+        ox: int = 0,
+        oy: int = 0,
+    ) -> QRectF:
+        """Return usable text rect (tight text-block rect when no polygon, inscribed core for polygons)."""
+        if item is not None and not item.polygon:
+            rect = QRectF(item.x - ox, item.y - oy, item.w, item.h)
+            if item.is_oval:
+                safe_w = max(14.0, rect.width() * 0.74)
+                safe_h = max(14.0, rect.height() * 0.74)
+                c = rect.center()
+                return QRectF(c.x() - safe_w * 0.5, c.y() - safe_h * 0.5, safe_w, safe_h)
+            pad_x = max(3.0, rect.width() * 0.05)
+            pad_y = max(3.0, rect.height() * 0.05)
+            return rect.adjusted(pad_x, pad_y, -pad_x, -pad_y)
+
         br = path.boundingRect()
         if br.width() < 16 or br.height() < 16:
             return br
@@ -219,17 +237,20 @@ class BubbleOverlay(QWidget):
         high = max(low, min(self.max_font_size, bubble_scale_cap))
         best_flags = Qt.AlignCenter | Qt.TextWordWrap
 
-        for sz in range(high, 4, -1):
-            candidate = QFont(self.font_family, sz)
+        for sz in range(high, 5, -1):
+            candidate = QFont(self.font_family)
+            candidate.setPixelSize(sz)
             candidate.setWeight(QFont.Weight.Medium)
             painter.setFont(candidate)
             bounds = painter.boundingRect(box, best_flags, text)
-            fits_box = bounds.width() <= box.width() and bounds.height() <= box.height()
+            fits_box = bounds.width() <= box.width() - 2 and bounds.height() <= box.height() - 2
             fits_path = path is None or self._bounds_inside_path(bounds, path)
             if fits_box and fits_path:
                 return candidate, best_flags
 
-        return QFont(self.font_family, 6), Qt.AlignCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere
+        fallback = QFont(self.font_family)
+        fallback.setPixelSize(7)
+        return fallback, Qt.AlignCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere
 
     def paintEvent(self, _event) -> None:
         if self.hidden_by_user or not self.items:
@@ -244,20 +265,26 @@ class BubbleOverlay(QWidget):
 
         prepared: list[tuple[BubbleOverlayItem, QPainterPath]] = []
 
-        # Pass 1: Paint all opaque bubble fill plates first so adjacent bubbles never erase another's text
+        # Pass 1: Paint all opaque fill plates first so adjacent blocks never erase another's text
         for item in self.items:
             if not item.text.strip():
                 continue
             path = self._build_bubble_path(item, ox, oy)
             prepared.append((item, path))
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(*item.bg_rgb, 255))
+            alpha = 242 if item.is_free_text else 255
+            painter.setBrush(QColor(*item.bg_rgb, alpha))
             painter.drawPath(path)
 
-        # Pass 2: Render fitted English text strictly inside each bubble's interior path
+        # Pass 2: Render fitted English text strictly inside each block's interior path
         for item, path in prepared:
-            text_box = self._inscribed_box(path)
-            font, flags = self._fit_font(painter, item.text, text_box, path=path)
+            text_box = self._inscribed_box(path, item=item, ox=ox, oy=oy)
+            font, flags = self._fit_font(
+                painter,
+                item.text,
+                text_box,
+                path=path if item.polygon else None,
+            )
             painter.setFont(font)
             painter.setPen(QColor(*item.fg_rgb, 255))
             painter.drawText(text_box, flags, item.text)

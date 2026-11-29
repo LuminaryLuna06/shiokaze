@@ -11,10 +11,11 @@ from .config import Settings
 
 _SYSTEM_PROMPT = (
     "You are an expert Japanese-to-English manga translator. "
-    "You receive an ordered JSON list of speech bubbles from a single manga page/screen "
+    "You receive an ordered JSON list of speech bubbles, narration boxes, and floating/SFX text from a single manga screen "
     "(already sorted in Japanese right-to-left reading order). "
-    "Translate each bubble into natural, punchy, idiomatic manga English that fits comfortably inside a speech bubble. "
-    "Use surrounding bubbles for pronoun/context continuity. "
+    "Translate each item into natural, punchy, idiomatic manga English that fits comfortably inside its box. "
+    "For sound effects (SFX), give a concise italicized-style cue like *bam* or *ding-dong*. "
+    "Use surrounding items for pronoun/context continuity. "
     "Return ONLY valid JSON matching: "
     '{"translations": [{"id": 0, "en": "..."}]} with every input id preserved.'
 )

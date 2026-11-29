@@ -181,7 +181,7 @@ class ShiokazeWindow(QWidget):
         secondary.addWidget(self.clear_btn)
         root.addLayout(secondary)
 
-        self.status_label = QLabel(f"Loading YOLO + manga-ocr on {self.pipeline.device.upper()}...")
+        self.status_label = QLabel(f"Loading RT-DETR + manga-ocr on {self.pipeline.device.upper()}...")
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: #93c5fd; font-size: 12px; padding-top: 4px;")
         root.addWidget(self.status_label)
@@ -393,6 +393,8 @@ class ShiokazeWindow(QWidget):
                     fg_rgb=b.fg_rgb,
                     text=en_text or b.jp_text,
                     jp_text=b.jp_text,
+                    is_free_text=b.is_free_text,
+                    is_oval=b.is_oval,
                     polygon=b.polygon,
                 )
                 for b, en_text in zip(bubbles, translations)

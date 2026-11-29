@@ -26,7 +26,7 @@ class Settings:
     claude_model: str = "claude-sonnet-4-6"
     gemini_model: str = "gemini-2.5-flash"
     live_interval_ms: int = 750
-    bubble_confidence: float = 0.35
+    bubble_confidence: float = 0.30
     hide_from_capture: bool = True
     region: list[int] | None = None  # [left, top, width, height] in logical points, or None for full screen
     font_family: str = "Arial"
@@ -59,26 +59,12 @@ class Settings:
         SETTINGS_PATH.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
 
-def resolve_yolo_model_paths() -> list[Path]:
-    """Return paths to YOLO speech-bubble models, downloading them if missing."""
-    candidates: list[Path] = []
-    dest_dir = DEFAULT_MODELS_DIR / "yolo"
-    names = [
-        ("yolov8m_seg-speech-bubble.pt", "kitsumed/yolov8m_seg-speech-bubble", "model.pt"),
-        ("comic-speech-bubble-detector-yolov8m.pt", "ogkalu/comic-speech-bubble-detector-yolov8m", "comic-speech-bubble-detector.pt"),
-    ]
-
-    for filename, repo_id, hf_filename in names:
-        target = dest_dir / filename
-        if not target.is_file():
-            from huggingface_hub import hf_hub_download
-
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            downloaded = Path(hf_hub_download(repo_id=repo_id, filename=hf_filename, local_dir=str(dest_dir)))
-            if downloaded != target and not target.exists():
-                downloaded.replace(target)
-        candidates.append(target)
-    return candidates
+def resolve_detector_model_id() -> str:
+    """Return local path to RT-DETR comic text & bubble detector if cached, else HF repo ID."""
+    local = DEFAULT_MODELS_DIR / "comic-text-and-bubble-detector"
+    if local.is_dir() and (local / "config.json").is_file():
+        return str(local)
+    return "ogkalu/comic-text-and-bubble-detector"
 
 
 def resolve_manga_ocr_path() -> str:
