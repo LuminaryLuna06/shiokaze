@@ -1,10 +1,11 @@
-"""Local ML pipeline: Koharu-style text-block & bubble detection (RT-DETR-v2) + manga-ocr on MPS."""
+"""Local ML pipeline: Koharu-style text-block detection (RT-DETR-v2), exact bubble interior contours, and manga-ocr on MPS."""
 from __future__ import annotations
 
 import re
 import threading
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -69,26 +70,6 @@ def _overlap_ratio_min(a: tuple[int, int, int, int], b: tuple[int, int, int, int
     return inter / float(min_area)
 
 
-def _is_oval_bubble(crop_rgb: np.ndarray, bg_rgb: tuple[int, int, int]) -> bool:
-    """True if at least two corners differ strongly from `bg_rgb` (oval/curved speech bubble)."""
-    h, w = crop_rgb.shape[:2]
-    if h < 20 or w < 20:
-        return False
-    ch, cw = max(3, h // 8), max(3, w // 8)
-    bg = np.array(bg_rgb, dtype=float)
-    patches = (
-        crop_rgb[:ch, :cw],
-        crop_rgb[:ch, -cw:],
-        crop_rgb[-ch:, :cw],
-        crop_rgb[-ch:, -cw:],
-    )
-    dark_corners = sum(
-        float(np.linalg.norm(np.median(p.reshape(-1, 3), axis=0) - bg)) > 45.0
-        for p in patches
-    )
-    return dark_corners >= 2
-
-
 def _sample_bubble_colors(crop_rgb: np.ndarray) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Sample dominant background color inside a text block and matching high-contrast ink color."""
     if crop_rgb.size == 0:
@@ -120,6 +101,121 @@ def _find_parent_bubble(
             best_ratio = ratio
             best_box = (bx1, by1, bx2, by2)
     return best_box
+
+
+def _extract_bubble_contour(
+    img_np: np.ndarray,
+    own_box: tuple[int, int, int, int],
+    all_text_boxes: list[tuple[int, int, int, int]],
+    parent_bubble: tuple[int, int, int, int] | None,
+    bg_rgb: tuple[int, int, int],
+    origin_x: int,
+    origin_y: int,
+) -> tuple[list[tuple[float, float]] | None, tuple[int, int, int, int]]:
+    """Extract the exact pixel interior polygon of a speech bubble, stopping at the ink outline.
+
+    Uses connected components of `bg_rgb`-matching pixels seeded inside `own_box`, fills text holes,
+    and partitions conjoined bubbles via box-distance Voronoi against neighboring text blocks.
+    """
+    img_h, img_w = img_np.shape[:2]
+    tx1, ty1, tx2, ty2 = own_box
+
+    if parent_bubble is not None:
+        rx1 = max(0, min(tx1 - 6, parent_bubble[0]))
+        ry1 = max(0, min(ty1 - 6, parent_bubble[1]))
+        rx2 = min(img_w, max(tx2 + 6, parent_bubble[2]))
+        ry2 = min(img_h, max(ty2 + 6, parent_bubble[3]))
+    else:
+        rx1 = max(0, tx1 - 14)
+        ry1 = max(0, ty1 - 14)
+        rx2 = min(img_w, tx2 + 14)
+        ry2 = min(img_h, ty2 + 14)
+
+    roi = img_np[ry1:ry2, rx1:rx2]
+    if roi.size == 0:
+        return None, own_box
+
+    bg = np.array(bg_rgb, dtype=np.int16)
+    diff = np.linalg.norm(roi.astype(np.int16) - bg, axis=2)
+    bg_mask = (diff < 46).astype(np.uint8)
+
+    num_labels, labels = cv2.connectedComponents(bg_mask)
+    lt_x1, lt_y1 = tx1 - rx1, ty1 - ry1
+    lt_x2, lt_y2 = tx2 - rx1, ty2 - ry1
+    sub_labels = labels[lt_y1:lt_y2, lt_x1:lt_x2]
+    valid = sub_labels[sub_labels > 0]
+    if valid.size == 0:
+        return None, own_box
+
+    vals, counts = np.unique(valid, return_counts=True)
+    best_lbl = int(vals[np.argmax(counts)])
+    comp = (labels == best_lbl).astype(np.uint8) * 255
+
+    # Fill internal Japanese text glyphs inside the bubble interior
+    contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None, own_box
+    filled = np.zeros_like(comp)
+    cv2.drawContours(filled, contours, -1, 255, thickness=-1)
+
+    # Guard against open borders (broken outline leaking into page margin): keep within clip box
+    clip = np.zeros_like(comp)
+    if parent_bubble is not None:
+        cx1 = max(0, parent_bubble[0] - rx1)
+        cy1 = max(0, parent_bubble[1] - ry1)
+        cx2 = min(rx2 - rx1, parent_bubble[2] - rx1)
+        cy2 = min(ry2 - ry1, parent_bubble[3] - ry1)
+    else:
+        cx1 = max(0, lt_x1 - 10)
+        cy1 = max(0, lt_y1 - 10)
+        cx2 = min(rx2 - rx1, lt_x2 + 10)
+        cy2 = min(ry2 - ry1, lt_y2 + 10)
+    clip[cy1:cy2, cx1:cx2] = 255
+    part = cv2.bitwise_and(filled, clip)
+
+    # Ensure all of own_box's interior text area stays covered even if a line slightly crossed bg threshold
+    own_mask = np.zeros_like(part)
+    own_mask[lt_y1:lt_y2, lt_x1:lt_x2] = 255
+    # Only include own_mask pixels where the bubble interior or text resides (keep border-safe)
+    part = cv2.bitwise_or(part, cv2.bitwise_and(own_mask, filled))
+
+    # Voronoi partition when multiple text blocks share the same ROI (e.g. conjoined bubbles)
+    others = [
+        b for b in all_text_boxes
+        if b != own_box and not (b[2] <= rx1 or b[0] >= rx2 or b[3] <= ry1 or b[1] >= ry2)
+    ]
+    if others:
+        rh, rw = part.shape
+        yy, xx = np.mgrid[ry1:ry2, rx1:rx2]
+        own_dx = np.maximum(0, np.maximum(tx1 - xx, xx - tx2))
+        own_dy = np.maximum(0, np.maximum(ty1 - yy, yy - ty2))
+        own_d2 = own_dx * own_dx + own_dy * own_dy
+        voronoi = np.ones((rh, rw), dtype=bool)
+        for ox1, oy1, ox2, oy2 in others:
+            odx = np.maximum(0, np.maximum(ox1 - xx, xx - ox2))
+            ody = np.maximum(0, np.maximum(oy1 - yy, yy - oy2))
+            od2 = odx * odx + ody * ody
+            voronoi &= (own_d2 <= od2)
+        part = np.where(voronoi, part, 0).astype(np.uint8)
+
+    p_contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not p_contours:
+        return None, own_box
+
+    c = max(p_contours, key=cv2.contourArea)
+    if cv2.contourArea(c) < 100:
+        return None, own_box
+
+    # Lightly simplify polygon while keeping exact curved outline fidelity
+    eps = 0.004 * cv2.arcLength(c, True)
+    approx = cv2.approxPolyDP(c, eps, True)
+    pts_local = approx.reshape(-1, 2)
+    if len(pts_local) < 3:
+        pts_local = c.reshape(-1, 2)
+
+    bx, by, bw, bh = cv2.boundingRect(c)
+    screen_poly = [(float(px + rx1 + origin_x), float(py + ry1 + origin_y)) for px, py in pts_local]
+    return screen_poly, (rx1 + bx, ry1 + by, rx1 + bx + bw, ry1 + by + bh)
 
 
 def _sort_manga_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
@@ -222,11 +318,10 @@ class BubblePipeline:
             elif cls_name in ("text_bubble", "text_free"):
                 text_candidates.append((float(score.item()), cls_name, (x1, y1, x2, y2)))
 
-        # Sort descending by confidence so deduplication keeps the cleanest prediction
         text_candidates.sort(key=lambda item: item[0], reverse=True)
 
         kept_boxes: list[tuple[int, int, int, int]] = []
-        bubbles: list[DetectedBubble] = []
+        ocr_items: list[tuple[float, str, tuple[int, int, int, int], str]] = []
 
         for score, cls_name, (x1, y1, x2, y2) in text_candidates:
             if any(
@@ -238,7 +333,6 @@ class BubblePipeline:
 
             kept_boxes.append((x1, y1, x2, y2))
 
-            # Slightly pad OCR crop so edge strokes/punctuation aren't clipped
             ocr_x1, ocr_y1 = max(0, x1 - 4), max(0, y1 - 4)
             ocr_x2, ocr_y2 = min(img_w, x2 + 4), min(img_h, y2 + 4)
             crop = image.crop((ocr_x1, ocr_y1, ocr_x2, ocr_y2))
@@ -256,42 +350,43 @@ class BubblePipeline:
             if not jp_text or not _JP_CHAR_RE.search(jp_text):
                 continue
 
+            ocr_items.append((score, cls_name, (x1, y1, x2, y2), jp_text))
+
+        all_valid_boxes = [item[2] for item in ocr_items]
+        bubbles: list[DetectedBubble] = []
+
+        for score, cls_name, (x1, y1, x2, y2), jp_text in ocr_items:
             parent_bubble = _find_parent_bubble((x1, y1, x2, y2), bubble_containers)
             is_free = parent_bubble is None and cls_name == "text_free"
 
-            # Cover plate: pad by 2px to cover glyph edges cleanly, clamped inside parent bubble border if present
-            cov_x1, cov_y1 = max(0, x1 - 2), max(0, y1 - 2)
-            cov_x2, cov_y2 = min(img_w, x2 + 2), min(img_h, y2 + 2)
-            if parent_bubble is not None:
-                bx1, by1, bx2, by2 = parent_bubble
-                # Clamp cover inside parent bubble inset by 4px so it never bleeds past the black outline
-                if bx2 - bx1 > 20:
-                    cov_x1 = max(cov_x1, bx1 + 4)
-                    cov_x2 = min(cov_x2, bx2 - 4)
-                if by2 - by1 > 20:
-                    cov_y1 = max(cov_y1, by1 + 4)
-                    cov_y2 = min(cov_y2, by2 - 4)
+            bg_rgb, fg_rgb = _sample_bubble_colors(img_np[y1:y2, x1:x2])
 
-            if cov_x2 <= cov_x1 + 8 or cov_y2 <= cov_y1 + 8:
-                cov_x1, cov_y1, cov_x2, cov_y2 = x1, y1, x2, y2
-
-            crop_cov = img_np[cov_y1:cov_y2, cov_x1:cov_x2]
-            bg_rgb, fg_rgb = _sample_bubble_colors(crop_cov)
-            is_oval = (not is_free) and _is_oval_bubble(crop_cov, bg_rgb)
+            polygon: list[tuple[float, float]] | None = None
+            cov_box = (x1, y1, x2, y2)
+            if not is_free:
+                polygon, cov_box = _extract_bubble_contour(
+                    img_np,
+                    own_box=(x1, y1, x2, y2),
+                    all_text_boxes=all_valid_boxes,
+                    parent_bubble=parent_bubble,
+                    bg_rgb=bg_rgb,
+                    origin_x=ox,
+                    origin_y=oy,
+                )
 
             bubbles.append(
                 DetectedBubble(
                     index=len(bubbles),
-                    x=ox + cov_x1,
-                    y=oy + cov_y1,
-                    w=cov_x2 - cov_x1,
-                    h=cov_y2 - cov_y1,
+                    x=ox + cov_box[0],
+                    y=oy + cov_box[1],
+                    w=max(1, cov_box[2] - cov_box[0]),
+                    h=max(1, cov_box[3] - cov_box[1]),
                     confidence=score,
                     jp_text=jp_text,
                     bg_rgb=bg_rgb,
                     fg_rgb=fg_rgb,
                     is_free_text=is_free,
-                    is_oval=is_oval,
+                    polygon=polygon,
                 )
             )
 

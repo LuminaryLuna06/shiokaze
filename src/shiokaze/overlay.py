@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from .config import resolve_comic_font_paths
@@ -26,7 +26,7 @@ class BubbleOverlayItem:
     jp_text: str = ""
     is_free_text: bool = False
     is_oval: bool = False
-    polygon: list[tuple[float, float]] | None = None  # optional screen-space polygon points
+    polygon: list[tuple[float, float]] | None = None  # screen-space polygon points
 
 
 def load_preferred_font_family(fallback: str = "Arial") -> str:
@@ -44,6 +44,37 @@ def load_preferred_font_family(fallback: str = "Arial") -> str:
             if families:
                 return families[0]
     return fallback
+
+
+def _hyphenate_long_words(fm: QFontMetricsF, text: str, max_w: float) -> str:
+    """Only break a single word that exceeds `max_w` using an explicit hyphen (`abc-\\nxyz`)."""
+    lines_out: list[str] = []
+    for raw_line in text.splitlines():
+        words_out: list[str] = []
+        for word in raw_line.split(" "):
+            if not word or fm.horizontalAdvance(word) <= max_w or len(word) < 4:
+                words_out.append(word)
+                continue
+            # Split long word into hyphenated chunks that each fit within max_w
+            chunks: list[str] = []
+            rest = word
+            while rest and fm.horizontalAdvance(rest) > max_w and len(rest) >= 4:
+                cut = len(rest) // 2
+                # Find the longest prefix + "-" that still fits inside max_w
+                best_cut = 2
+                for k in range(2, len(rest) - 1):
+                    if fm.horizontalAdvance(rest[:k] + "-") <= max_w:
+                        best_cut = k
+                    else:
+                        break
+                cut = max(2, min(best_cut, len(rest) - 2))
+                chunks.append(rest[:cut] + "-")
+                rest = rest[cut:]
+            if rest:
+                chunks.append(rest)
+            words_out.append("\n".join(chunks))
+        lines_out.append(" ".join(words_out))
+    return "\n".join(lines_out)
 
 
 class BubbleOverlay(QWidget):
@@ -103,9 +134,6 @@ class BubbleOverlay(QWidget):
         if item.polygon and len(item.polygon) >= 3:
             poly = QPolygonF([QPointF(px - ox, py - oy) for px, py in item.polygon])
             path.addPolygon(poly)
-        elif item.is_oval:
-            rect = QRectF(item.x - ox, item.y - oy, item.w, item.h)
-            path.addEllipse(rect)
         else:
             rect = QRectF(item.x - ox, item.y - oy, item.w, item.h)
             radius = min(8.0, rect.width() * 0.14, rect.height() * 0.14)
@@ -136,16 +164,11 @@ class BubbleOverlay(QWidget):
         ox: int = 0,
         oy: int = 0,
     ) -> QRectF:
-        """Return usable text rect (tight text-block rect when no polygon, inscribed core for polygons)."""
+        """Find the largest usable text rectangle inside `path`."""
         if item is not None and not item.polygon:
             rect = QRectF(item.x - ox, item.y - oy, item.w, item.h)
-            if item.is_oval:
-                safe_w = max(14.0, rect.width() * 0.74)
-                safe_h = max(14.0, rect.height() * 0.74)
-                c = rect.center()
-                return QRectF(c.x() - safe_w * 0.5, c.y() - safe_h * 0.5, safe_w, safe_h)
-            pad_x = max(3.0, rect.width() * 0.05)
-            pad_y = max(3.0, rect.height() * 0.05)
+            pad_x = max(2.0, rect.width() * 0.04)
+            pad_y = max(2.0, rect.height() * 0.04)
             return rect.adjusted(pad_x, pad_y, -pad_x, -pad_y)
 
         br = path.boundingRect()
@@ -155,12 +178,11 @@ class BubbleOverlay(QWidget):
         best_rect: QRectF | None = None
         best_area = 0.0
 
-        # Probe horizontal chords across the bubble and vertical spans through each chord midpoint
-        for frac in (0.35, 0.42, 0.50, 0.58, 0.65):
+        for frac in (0.30, 0.40, 0.50, 0.60, 0.70):
             y = br.top() + br.height() * frac
-            # Find longest contiguous inside segment along scanline y
             runs: list[tuple[float, float]] = []
             run_start: float | None = None
+            prev_x = br.left()
             for i in range(1, 28):
                 x = br.left() + br.width() * (i / 28.0)
                 if path.contains(QPointF(x, y)):
@@ -182,7 +204,6 @@ class BubbleOverlay(QWidget):
                 continue
             cx = (seg_l + seg_r) * 0.5
 
-            # Measure vertical chord through cx containing y
             y_top, y_bot = y, y
             for j in range(1, 28):
                 cand_y = y - br.height() * (j / 28.0)
@@ -199,11 +220,10 @@ class BubbleOverlay(QWidget):
             chord_h = max(12.0, y_bot - y_top)
             cy = (y_top + y_bot) * 0.5
 
-            # Test candidate inscribed rectangles centered at (cx, cy) and pick largest inside path
-            for wf in (0.90, 0.82, 0.74, 0.66):
-                for hf in (0.88, 0.78, 0.70, 0.60):
-                    rw = max(16.0, chord_w * wf)
-                    rh = max(16.0, chord_h * hf)
+            for wf in (0.94, 0.86, 0.78, 0.70):
+                for hf in (0.92, 0.82, 0.72, 0.62):
+                    rw = max(14.0, chord_w * wf)
+                    rh = max(14.0, chord_h * hf)
                     cand = QRectF(cx - rw * 0.5, cy - rh * 0.5, rw, rh)
                     if cls._bounds_inside_path(cand, path):
                         area = rw * rh
@@ -214,9 +234,8 @@ class BubbleOverlay(QWidget):
         if best_rect is not None:
             return best_rect
 
-        # Fallback centered core if polygon is extremely narrow/irregular
-        safe_w = max(16.0, br.width() * 0.60)
-        safe_h = max(16.0, br.height() * 0.60)
+        safe_w = max(16.0, br.width() * 0.75)
+        safe_h = max(16.0, br.height() * 0.75)
         c = br.center()
         return QRectF(c.x() - safe_w * 0.5, c.y() - safe_h * 0.5, safe_w, safe_h)
 
@@ -226,31 +245,49 @@ class BubbleOverlay(QWidget):
         text: str,
         box: QRectF,
         path: QPainterPath | None = None,
-    ) -> tuple[QFont, int]:
-        """Find the largest font size (scaled to bubble area) that fits without wrapping quirks.
-
-        Qt word-wrapping is non-monotonic (a larger font can wrap onto an extra line and become
-        narrower than a smaller font), so we scan top-down instead of binary searching.
-        """
-        low = max(5, self.min_font_size)
-        bubble_scale_cap = max(12, int(round(math.sqrt(max(1.0, box.width() * box.height())) * 0.20)))
+    ) -> tuple[QFont, int, str]:
+        """Find largest pixel-sized font fitting inside `box` and `path`, hyphenating only if needed."""
+        low = max(6, self.min_font_size)
+        bubble_scale_cap = max(12, int(round(math.sqrt(max(1.0, box.width() * box.height())) * 0.21)))
         high = max(low, min(self.max_font_size, bubble_scale_cap))
         best_flags = Qt.AlignCenter | Qt.TextWordWrap
 
-        for sz in range(high, 5, -1):
+        # Pass A: Normal whole-word wrapping down to `low` (prefer never breaking words)
+        for sz in range(high, low - 1, -1):
             candidate = QFont(self.font_family)
             candidate.setPixelSize(sz)
             candidate.setWeight(QFont.Weight.Medium)
             painter.setFont(candidate)
+            fm = QFontMetricsF(candidate)
+            # Check single-word widths too so Qt doesn't silently clip a long word horizontally
+            words_ok = all(fm.horizontalAdvance(w) <= box.width() - 2 for w in text.split())
+            if not words_ok:
+                continue
             bounds = painter.boundingRect(box, best_flags, text)
             fits_box = bounds.width() <= box.width() - 2 and bounds.height() <= box.height() - 2
             fits_path = path is None or self._bounds_inside_path(bounds, path)
             if fits_box and fits_path:
-                return candidate, best_flags
+                return candidate, best_flags, text
+
+        # Pass B: Try smaller readable sizes (8..6px) with explicit hyphenation (`abc-\nxyz`) if needed
+        for sz in range(max(low, 11), 5, -1):
+            candidate = QFont(self.font_family)
+            candidate.setPixelSize(sz)
+            candidate.setWeight(QFont.Weight.Medium)
+            painter.setFont(candidate)
+            fm = QFontMetricsF(candidate)
+            wrapped = _hyphenate_long_words(fm, text, max(12.0, box.width() - 3))
+            bounds = painter.boundingRect(box, best_flags, wrapped)
+            fits_box = bounds.width() <= box.width() and bounds.height() <= box.height()
+            fits_path = path is None or self._bounds_inside_path(bounds, path)
+            if fits_box and fits_path:
+                return candidate, best_flags, wrapped
 
         fallback = QFont(self.font_family)
-        fallback.setPixelSize(7)
-        return fallback, Qt.AlignCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere
+        fallback.setPixelSize(max(6, low))
+        fallback.setWeight(QFont.Weight.Medium)
+        fm = QFontMetricsF(fallback)
+        return fallback, best_flags, _hyphenate_long_words(fm, text, max(12.0, box.width() - 3))
 
     def paintEvent(self, _event) -> None:
         if self.hidden_by_user or not self.items:
@@ -279,7 +316,7 @@ class BubbleOverlay(QWidget):
         # Pass 2: Render fitted English text strictly inside each block's interior path
         for item, path in prepared:
             text_box = self._inscribed_box(path, item=item, ox=ox, oy=oy)
-            font, flags = self._fit_font(
+            font, flags, fitted_text = self._fit_font(
                 painter,
                 item.text,
                 text_box,
@@ -287,4 +324,4 @@ class BubbleOverlay(QWidget):
             )
             painter.setFont(font)
             painter.setPen(QColor(*item.fg_rgb, 255))
-            painter.drawText(text_box, flags, item.text)
+            painter.drawText(text_box, flags, fitted_text)

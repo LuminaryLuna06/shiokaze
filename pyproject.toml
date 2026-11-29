@@ -16,6 +16,7 @@ dependencies = [
     "manga-ocr>=0.1.14",
     "mss>=9.0",
     "numpy>=1.26",
+    "opencv-python>=4.8",
     "pillow>=11.0",
     "pynput>=1.7",
     "pyobjc-core>=10; sys_platform == 'darwin'",

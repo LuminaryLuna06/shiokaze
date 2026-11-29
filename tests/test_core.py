@@ -8,7 +8,11 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from PySide6.QtGui import QFont, QFontMetricsF
+from PySide6.QtWidgets import QApplication
+
 from shiokaze.config import Settings
+from shiokaze.overlay import _hyphenate_long_words
 from shiokaze.pipeline import (
     BubblePipeline,
     DetectedBubble,
@@ -90,6 +94,15 @@ class TestPipelineHelpers(unittest.TestCase):
         b_bottom = DetectedBubble(2, 200, 260, 80, 100, 0.9, "下", (255, 255, 255), (0, 0, 0))
         ordered = _sort_manga_rtl([b_left, b_bottom, b_right])
         self.assertEqual([b.jp_text for b in ordered], ["右", "左", "下"])
+
+    def test_hyphenate_long_words(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        font = QFont("Arial")
+        font.setPixelSize(14)
+        fm = QFontMetricsF(font)
+        wrapped = _hyphenate_long_words(fm, "Unbelievable!", 42.0)
+        self.assertIn("-\n", wrapped)
+        self.assertNotIn(" \n", wrapped)
 
     def test_detector_and_manga_ocr_end_to_end(self) -> None:
         # Draw a panel containing a white bubble AND floating Japanese text outside the bubble
