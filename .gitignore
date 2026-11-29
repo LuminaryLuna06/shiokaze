@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS & Editors
+.DS_Store
+.vscode/
+.idea/
+
+# Secrets & local model caches
+.env
+.env.*
+*.key
+*.pem
+models/
+settings.json
