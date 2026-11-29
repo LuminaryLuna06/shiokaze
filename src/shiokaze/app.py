@@ -414,6 +414,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     win = ShiokazeWindow()
+    app.aboutToQuit.connect(win.hotkeys.stop)
     win.show()
     sys.exit(app.exec())
 

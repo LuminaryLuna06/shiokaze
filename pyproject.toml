@@ -18,7 +18,6 @@ dependencies = [
     "numpy>=1.26",
     "opencv-python>=4.8",
     "pillow>=11.0",
-    "pynput>=1.7",
     "pyobjc-core>=10; sys_platform == 'darwin'",
     "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",

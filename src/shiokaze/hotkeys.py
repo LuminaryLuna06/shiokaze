@@ -1,11 +1,25 @@
-"""Global macOS hotkeys using pynput (Control + Option + letter)."""
+"""Native macOS global & local hotkeys via AppKit NSEvent (Control + Option + letter).
+
+Uses AppKit monitors on Qt's main Cocoa run loop rather than pynput's background
+CGEventTap thread, avoiding PyObjC/GIL SIGSEGV crashes on macOS.
+"""
 from __future__ import annotations
+
+import sys
 
 from PySide6.QtCore import QObject, Signal
 
+# macOS virtual key codes (layout-independent) for Q, L, H, R
+_KEYCODE_MAP = {
+    12: "q",
+    37: "l",
+    4: "h",
+    15: "r",
+}
+
 
 class GlobalHotkeys(QObject):
-    """Emits Qt signals when global Control+Option shortcuts are pressed."""
+    """Emits Qt signals when Control+Option shortcuts are pressed anywhere on macOS."""
 
     snapshot = Signal()
     toggle_live = Signal()
@@ -15,69 +29,71 @@ class GlobalHotkeys(QObject):
 
     def __init__(self) -> None:
         super().__init__()
-        self._listener = None
+        self._global_monitor = None
+        self._local_monitor = None
 
-    @staticmethod
-    def _letter(key) -> str | None:
-        char = getattr(key, "char", None)
-        if char and len(char) == 1 and char.isprintable():
-            return char.lower()
-        vk = getattr(key, "vk", None)
-        if vk is not None and 65 <= vk <= 90:
-            return chr(vk).lower()
-        # macOS Carbon virtual key codes for Q/L/H/R when modifiers suppress char
-        mac_vk = {12: "q", 37: "l", 4: "h", 15: "r"}
-        if vk in mac_vk:
-            return mac_vk[vk]
-        return None
+    def _handle_event(self, event) -> None:
+        try:
+            from AppKit import NSEventModifierFlagControl, NSEventModifierFlagOption
+
+            flags = int(event.modifierFlags())
+            required = int(NSEventModifierFlagControl) | int(NSEventModifierFlagOption)
+            if (flags & required) != required:
+                return
+
+            letter = _KEYCODE_MAP.get(int(event.keyCode()))
+            if not letter:
+                chars = (event.charactersIgnoringModifiers() or "").lower()
+                if chars in ("q", "l", "h", "r"):
+                    letter = chars
+
+            if letter == "q":
+                self.snapshot.emit()
+            elif letter == "l":
+                self.toggle_live.emit()
+            elif letter == "h":
+                self.toggle_hide.emit()
+            elif letter == "r":
+                self.pick_region.emit()
+        except Exception:
+            pass
 
     def start(self) -> None:
-        if self._listener is not None:
+        if sys.platform != "darwin":
+            return
+        if self._global_monitor is not None:
             return
         try:
-            from pynput import keyboard
+            from AppKit import NSEvent, NSEventMaskKeyDown
 
-            held: set[str] = set()
-            handlers = {
-                "q": self.snapshot.emit,
-                "l": self.toggle_live.emit,
-                "h": self.toggle_hide.emit,
-                "r": self.pick_region.emit,
-            }
+            def on_global(event) -> None:
+                self._handle_event(event)
 
-            def modifier_kind(key) -> str | None:
-                name = getattr(key, "name", "")
-                if name.startswith("ctrl"):
-                    return "ctrl"
-                if name.startswith("alt"):
-                    return "alt"
-                return None
+            def on_local(event):
+                self._handle_event(event)
+                return event
 
-            def on_press(key) -> None:
-                mod = modifier_kind(key)
-                if mod:
-                    held.add(mod)
-                elif held >= {"ctrl", "alt"}:
-                    fn = handlers.get(self._letter(key))
-                    if fn:
-                        fn()
-
-            def on_release(key) -> None:
-                mod = modifier_kind(key)
-                if mod:
-                    held.discard(mod)
-
-            self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)
-            self._listener.daemon = True
-            self._listener.start()
+            self._global_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskKeyDown, on_global
+            )
+            self._local_monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskKeyDown, on_local
+            )
         except Exception as exc:
-            self._listener = None
+            self.stop()
             self.failed.emit(str(exc))
 
     def stop(self) -> None:
-        if self._listener is not None:
-            try:
-                self._listener.stop()
-            except Exception:
-                pass
-            self._listener = None
+        if sys.platform != "darwin":
+            return
+        try:
+            from AppKit import NSEvent
+
+            if self._global_monitor is not None:
+                NSEvent.removeMonitor_(self._global_monitor)
+                self._global_monitor = None
+            if self._local_monitor is not None:
+                NSEvent.removeMonitor_(self._local_monitor)
+                self._local_monitor = None
+        except Exception:
+            pass
