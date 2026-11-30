@@ -9,12 +9,14 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -24,8 +26,15 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .config import Settings
 from .hotkeys import GlobalHotkeys
-from .macos_window import capture_screen, downsample_gray, frame_diff_ratio, hide_from_capture
+from .macos_window import (
+    capture_screen,
+    configure_control_window,
+    downsample_gray,
+    frame_diff_ratio,
+    hide_from_capture,
+)
 from .overlay import BubbleOverlay, BubbleOverlayItem, load_preferred_font_family
+from .page_cache import PageCache
 from .pipeline import BubblePipeline
 from .region_picker import RegionPicker
 from .translator import translate_bubbles
@@ -71,6 +80,7 @@ class ShiokazeWindow(QWidget):
             font_family=self.font_family,
             min_font_size=self.settings.min_font_size,
             max_font_size=self.settings.max_font_size,
+            hide_on_hover=self.settings.hide_bubble_on_hover,
         )
         self.picker = RegionPicker(self.screen)
         self.picker.picked.connect(self._on_region_picked)
@@ -79,9 +89,14 @@ class ShiokazeWindow(QWidget):
         self._live_active = False
         self._last_gray = None
         self._pending_settle = False
+        self.page_cache = PageCache(max_entries=64)
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(self.settings.live_interval_ms)
         self._live_timer.timeout.connect(self._on_live_tick)
+        self._context_save_timer = QTimer(self)
+        self._context_save_timer.setSingleShot(True)
+        self._context_save_timer.setInterval(400)
+        self._context_save_timer.timeout.connect(self._save_settings_from_ui)
 
         self.hotkeys = GlobalHotkeys()
         self.hotkeys.snapshot.connect(self.trigger_snapshot)
@@ -104,22 +119,50 @@ class ShiokazeWindow(QWidget):
 
     def _build_ui(self) -> None:
         self.setWindowTitle(f"Shiokaze v{__version__}")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, self.settings.always_on_top)
         self.setStyleSheet(
             """
-            QWidget { background-color: #111622; color: #e6edf7; font-size: 13px; }
-            QLineEdit, QComboBox {
-                background-color: #1b2334; border: 1px solid #2c3852;
-                border-radius: 6px; padding: 6px 8px; color: #f0f5ff;
+            QWidget { background-color: #f4f9ff; color: #0f172a; font-size: 13px; }
+            QLabel { background-color: transparent; color: #0f172a; }
+            QLineEdit, QComboBox, QPlainTextEdit {
+                background-color: #ffffff; border: 1px solid #cbd5e1;
+                border-radius: 6px; padding: 6px 8px; color: #0f172a;
+                selection-background-color: #bae6fd; selection-color: #0f172a;
+            }
+            QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {
+                border: 1px solid #0284c7;
+            }
+            QComboBox::drop-down { border: none; width: 22px; }
+            QComboBox QAbstractItemView {
+                background-color: #ffffff; color: #0f172a;
+                border: 1px solid #cbd5e1;
+                selection-background-color: #e0f2fe; selection-color: #0f172a;
+            }
+            QCheckBox { background-color: transparent; color: #0f172a; spacing: 6px; }
+            QCheckBox::indicator {
+                width: 15px; height: 15px; border-radius: 4px;
+                border: 1px solid #94a3b8; background-color: #ffffff;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #0284c7; border-color: #0284c7;
             }
             QPushButton {
-                background-color: #1e293b; border: 1px solid #334155;
-                border-radius: 6px; padding: 7px 12px; font-weight: 600;
+                background-color: #ffffff; border: 1px solid #cbd5e1;
+                border-radius: 6px; padding: 7px 12px; font-weight: 600; color: #0f172a;
             }
-            QPushButton:hover { background-color: #293548; }
-            QPushButton#primary { background-color: #2563eb; border-color: #3b82f6; color: white; }
-            QPushButton#primary:hover { background-color: #1d4ed8; }
-            QPushButton#liveOn { background-color: #0f766e; border-color: #14b8a6; color: white; }
+            QPushButton:hover { background-color: #e0f2fe; border-color: #7dd3fc; }
+            QPushButton:pressed { background-color: #bae6fd; }
+            QPushButton:disabled {
+                background-color: #f1f5f9; color: #94a3b8; border-color: #e2e8f0;
+            }
+            QPushButton#primary { background-color: #0284c7; border-color: #0369a1; color: #ffffff; }
+            QPushButton#primary:hover { background-color: #0369a1; }
+            QPushButton#primary:disabled {
+                background-color: #7dd3fc; border-color: #7dd3fc; color: #f8fafc;
+            }
+            QPushButton#liveOn { background-color: #0d9488; border-color: #0f766e; color: #ffffff; }
+            QPushButton#liveOn:hover { background-color: #0f766e; }
             """
         )
 
@@ -158,6 +201,26 @@ class ShiokazeWindow(QWidget):
         region_row.addWidget(self.full_screen_btn)
         form.addRow("Capture Area:", region_row)
 
+        self.context_input = QPlainTextEdit()
+        self.context_input.setFixedHeight(64)
+        self.context_input.setTabChangesFocus(True)
+        self.context_input.setPlaceholderText(
+            "Optional: character names, gender/pronouns, honorifics, tone "
+            "(e.g. 'Ren (male) calls Yuki (female) senpai; casual tone')..."
+        )
+        self.context_input.textChanged.connect(self._context_save_timer.start)
+        form.addRow("Context:", self.context_input)
+
+        options_row = QHBoxLayout()
+        self.always_on_top_check = QCheckBox("Always on top")
+        self.always_on_top_check.toggled.connect(self._on_always_on_top_toggled)
+        self.hover_hide_check = QCheckBox("Hide bubble on hover")
+        self.hover_hide_check.toggled.connect(self._on_hover_hide_toggled)
+        options_row.addWidget(self.always_on_top_check)
+        options_row.addWidget(self.hover_hide_check)
+        options_row.addStretch(1)
+        form.addRow("Options:", options_row)
+
         root.addLayout(form)
 
         actions = QHBoxLayout()
@@ -183,7 +246,7 @@ class ShiokazeWindow(QWidget):
 
         self.status_label = QLabel(f"Loading RT-DETR + manga-ocr on {self.pipeline.device.upper()}...")
         self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet("color: #93c5fd; font-size: 12px; padding-top: 4px;")
+        self.status_label.setStyleSheet("color: #0369a1; font-size: 12px; padding-top: 4px;")
         root.addWidget(self.status_label)
 
     def _build_tray(self) -> None:
@@ -227,12 +290,41 @@ class ShiokazeWindow(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         hide_from_capture(self, self.settings.hide_from_capture)
+        configure_control_window(self, self.settings.always_on_top)
+
+    def _on_always_on_top_toggled(self, checked: bool) -> None:
+        self.settings.always_on_top = checked
+        self.settings.save()
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
+        if was_visible:
+            self.show()
+            hide_from_capture(self, self.settings.hide_from_capture)
+            configure_control_window(self, checked)
+
+    def _on_hover_hide_toggled(self, checked: bool) -> None:
+        self.settings.hide_bubble_on_hover = checked
+        self.settings.save()
+        self.overlay.set_hide_on_hover(checked)
 
     def _sync_ui_from_settings(self) -> None:
         idx = self.provider_combo.findData(self.settings.provider)
         self.provider_combo.blockSignals(True)
         self.provider_combo.setCurrentIndex(max(0, idx))
         self.provider_combo.blockSignals(False)
+
+        self.context_input.blockSignals(True)
+        self.context_input.setPlainText(self.settings.translation_context)
+        self.context_input.blockSignals(False)
+
+        self.always_on_top_check.blockSignals(True)
+        self.always_on_top_check.setChecked(self.settings.always_on_top)
+        self.always_on_top_check.blockSignals(False)
+
+        self.hover_hide_check.blockSignals(True)
+        self.hover_hide_check.setChecked(self.settings.hide_bubble_on_hover)
+        self.hover_hide_check.blockSignals(False)
+
         self._refresh_provider_fields()
         self._update_region_label()
 
@@ -256,10 +348,13 @@ class ShiokazeWindow(QWidget):
         self.settings.save()
 
     def _save_settings_from_ui(self) -> None:
+        if self._context_save_timer.isActive():
+            self._context_save_timer.stop()
         provider = self.provider_combo.currentData()
         self.settings.provider = provider
         model_text = self.model_combo.currentText().strip()
         key_text = self.api_key_input.text().strip()
+        self.settings.translation_context = self.context_input.toPlainText().strip()
         if provider == "claude":
             if model_text:
                 self.settings.claude_model = model_text
@@ -328,14 +423,37 @@ class ShiokazeWindow(QWidget):
             self.live_btn.setStyle(self.live_btn.style())
             self.status_updated.emit("Live watch stopped.")
 
+    def _cache_scope(self) -> tuple:
+        provider = self.settings.provider
+        model = self.settings.claude_model if provider == "claude" else self.settings.gemini_model
+        region = tuple(self.settings.region) if self.settings.region else None
+        return (
+            region,
+            provider,
+            model,
+            self.settings.translation_context.strip(),
+            round(float(self.settings.bubble_confidence), 4),
+        )
+
     def _on_live_tick(self) -> None:
         if self._busy or not self._live_active:
             return
         try:
-            img, _ = capture_screen(self.settings.region)
+            if self._context_save_timer.isActive():
+                self._save_settings_from_ui()
+            img, origin = capture_screen(self.settings.region)
             curr_gray = downsample_gray(img)
             diff = frame_diff_ratio(self._last_gray, curr_gray)
             if diff > 0.03:
+                cached = self.page_cache.lookup(curr_gray, origin, self._cache_scope())
+                if cached is not None:
+                    self._last_gray = curr_gray
+                    self._pending_settle = False
+                    self._apply_bubbles(
+                        cached,
+                        f"Restored {len(cached)} cached bubbles (instant cache).",
+                    )
+                    return
                 # Page is changing or scrolling: clear stale overlays on big motion and wait one tick to settle
                 if diff > 0.09 and self.overlay.items:
                     self.overlay.clear_items()
@@ -344,6 +462,13 @@ class ShiokazeWindow(QWidget):
             elif self._pending_settle:
                 self._pending_settle = False
                 self._last_gray = curr_gray
+                cached = self.page_cache.lookup(curr_gray, origin, self._cache_scope())
+                if cached is not None:
+                    self._apply_bubbles(
+                        cached,
+                        f"Restored {len(cached)} cached bubbles (instant cache).",
+                    )
+                    return
                 self.trigger_snapshot()
         except Exception as exc:
             self.status_updated.emit(f"Capture error: {exc}")
@@ -359,10 +484,22 @@ class ShiokazeWindow(QWidget):
     def _run_capture_and_translate(self) -> None:
         try:
             t0 = time.perf_counter()
-            self.status_updated.emit("Capturing & detecting speech bubbles...")
+            self.status_updated.emit("Capturing & checking page cache...")
             img, origin = capture_screen(self.settings.region)
-            self._last_gray = downsample_gray(img)
+            curr_gray = downsample_gray(img)
+            self._last_gray = curr_gray
 
+            scope = self._cache_scope()
+            cached = self.page_cache.lookup(curr_gray, origin, scope)
+            if cached is not None:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.bubbles_ready.emit(
+                    cached,
+                    f"Restored {len(cached)} cached bubbles ({elapsed_ms:.0f} ms cache hit).",
+                )
+                return
+
+            self.status_updated.emit("Detecting speech bubbles...")
             bubbles = self.pipeline.detect_and_ocr(
                 img,
                 origin,
@@ -399,6 +536,7 @@ class ShiokazeWindow(QWidget):
                 )
                 for b, en_text in zip(bubbles, translations)
             ]
+            self.page_cache.put(curr_gray, origin, scope, items)
             self.bubbles_ready.emit(
                 items,
                 f"Translated {len(items)} bubbles ({t_ocr:.2f}s OCR + {t_api:.2f}s {provider_label}).",

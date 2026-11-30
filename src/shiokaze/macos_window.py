@@ -36,8 +36,28 @@ def configure_overlay_window(widget) -> None:
     try:
         win = _ns_window(widget)
         if win is not None:
+            win.setHidesOnDeactivate_(False)
+            win.setCanHide_(False)
             win.setCollectionBehavior_((1 << 0) | (1 << 4) | (1 << 8))
             win.setLevel_(25)  # NSStatusWindowLevel
+    except Exception:
+        pass
+
+
+def configure_control_window(widget, always_on_top: bool = True) -> None:
+    """Keep the control window visible across Spaces/outside clicks when `always_on_top` is enabled."""
+    try:
+        win = _ns_window(widget)
+        if win is None:
+            return
+        win.setHidesOnDeactivate_(False)
+        if always_on_top:
+            # Join all Spaces + appear over full-screen readers without hiding on outside clicks
+            win.setCollectionBehavior_((1 << 0) | (1 << 8))
+            win.setLevel_(25)  # NSStatusWindowLevel
+        else:
+            win.setCollectionBehavior_(0)
+            win.setLevel_(0)  # NSNormalWindowLevel
     except Exception:
         pass
 

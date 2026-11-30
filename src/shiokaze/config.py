@@ -28,6 +28,9 @@ class Settings:
     live_interval_ms: int = 750
     bubble_confidence: float = 0.30
     hide_from_capture: bool = True
+    always_on_top: bool = True
+    hide_bubble_on_hover: bool = True
+    translation_context: str = ""
     region: list[int] | None = None  # [left, top, width, height] in logical points, or None for full screen
     font_family: str = "Arial"
     min_font_size: int = 6

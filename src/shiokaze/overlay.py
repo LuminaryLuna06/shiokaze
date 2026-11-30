@@ -4,8 +4,17 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPainterPath, QPolygonF
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontDatabase,
+    QFontMetricsF,
+    QPainter,
+    QPainterPath,
+    QPolygonF,
+)
 from PySide6.QtWidgets import QWidget
 
 from .config import resolve_comic_font_paths
@@ -80,14 +89,28 @@ def _hyphenate_long_words(fm: QFontMetricsF, text: str, max_w: float) -> str:
 class BubbleOverlay(QWidget):
     """Click-through transparent overlay positioned over the primary display."""
 
-    def __init__(self, screen, font_family: str = "Arial", min_font_size: int = 6, max_font_size: int = 28):
+    def __init__(
+        self,
+        screen,
+        font_family: str = "Arial",
+        min_font_size: int = 6,
+        max_font_size: int = 28,
+        hide_on_hover: bool = True,
+    ):
         super().__init__()
         self.screen_ = screen
         self.font_family = font_family
         self.min_font_size = min_font_size
         self.max_font_size = max_font_size
+        self.hide_on_hover = hide_on_hover
         self.items: list[BubbleOverlayItem] = []
         self.hidden_by_user = False
+        self._hovered_indices: set[int] = set()
+        self._cached_paths: list[tuple[int, BubbleOverlayItem, QPainterPath]] = []
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(45)
+        self._hover_timer.timeout.connect(self._check_hover)
 
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -98,33 +121,99 @@ class BubbleOverlay(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        if hasattr(Qt, "WA_MacAlwaysShowToolWindow"):
+            self.setAttribute(Qt.WA_MacAlwaysShowToolWindow, True)
         self.setGeometry(screen.geometry())
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         hide_from_capture(self, True)
         configure_overlay_window(self)
+        self._sync_hover_timer()
+
+    def _rebuild_cached_paths(self) -> None:
+        geo = self.screen_.geometry()
+        ox, oy = geo.x(), geo.y()
+        self._cached_paths = [
+            (idx, item, self._build_bubble_path(item, ox, oy))
+            for idx, item in enumerate(self.items)
+            if item.text.strip()
+        ]
+
+    def _sync_hover_timer(self) -> None:
+        should_run = (
+            self.hide_on_hover
+            and not self.hidden_by_user
+            and bool(self._cached_paths)
+            and self.isVisible()
+        )
+        if should_run:
+            if not self._hover_timer.isActive():
+                self._hover_timer.start()
+        elif self._hover_timer.isActive():
+            self._hover_timer.stop()
+
+    def _update_hover_for_global_pos(self, global_pos: QPoint) -> bool:
+        if not self.hide_on_hover or self.hidden_by_user or not self._cached_paths:
+            if self._hovered_indices:
+                self._hovered_indices.clear()
+                self.update()
+                return True
+            return False
+
+        geo = self.screen_.geometry()
+        local_pt = QPointF(global_pos.x() - geo.x(), global_pos.y() - geo.y())
+        new_hovered = {
+            idx for idx, _item, path in self._cached_paths if path.contains(local_pt)
+        }
+        if new_hovered != self._hovered_indices:
+            self._hovered_indices = new_hovered
+            self.update()
+            return True
+        return False
+
+    def _check_hover(self) -> None:
+        self._update_hover_for_global_pos(QCursor.pos())
+
+    def set_hide_on_hover(self, enabled: bool) -> None:
+        self.hide_on_hover = enabled
+        if not enabled and self._hovered_indices:
+            self._hovered_indices.clear()
+            self.update()
+        self._sync_hover_timer()
+        if enabled:
+            self._check_hover()
 
     def set_items(self, items: list[BubbleOverlayItem]) -> None:
         self.items = items
+        self._hovered_indices.clear()
+        self._rebuild_cached_paths()
         if items and not self.hidden_by_user:
             self.show()
             hide_from_capture(self, True)
             configure_overlay_window(self)
+        self._sync_hover_timer()
+        self._check_hover()
         self.update()
 
     def clear_items(self) -> None:
         self.items = []
+        self._cached_paths = []
+        self._hovered_indices.clear()
+        self._sync_hover_timer()
         self.update()
 
     def set_suppressed(self, suppressed: bool) -> None:
         self.hidden_by_user = suppressed
         if suppressed:
+            self._hovered_indices.clear()
             self.hide()
         elif self.items:
             self.show()
             hide_from_capture(self, True)
             configure_overlay_window(self)
+            self._check_hover()
+        self._sync_hover_timer()
         self.update()
 
     @staticmethod
@@ -299,22 +388,23 @@ class BubbleOverlay(QWidget):
 
         geo = self.screen_.geometry()
         ox, oy = geo.x(), geo.y()
+        if not self._cached_paths:
+            self._rebuild_cached_paths()
 
-        prepared: list[tuple[BubbleOverlayItem, QPainterPath]] = []
+        visible: list[tuple[BubbleOverlayItem, QPainterPath]] = []
 
         # Pass 1: Paint all opaque fill plates first so adjacent blocks never erase another's text
-        for item in self.items:
-            if not item.text.strip():
+        for idx, item, path in self._cached_paths:
+            if idx in self._hovered_indices:
                 continue
-            path = self._build_bubble_path(item, ox, oy)
-            prepared.append((item, path))
+            visible.append((item, path))
             painter.setPen(Qt.NoPen)
             alpha = 242 if item.is_free_text else 255
             painter.setBrush(QColor(*item.bg_rgb, alpha))
             painter.drawPath(path)
 
-        # Pass 2: Render fitted English text strictly inside each block's interior path
-        for item, path in prepared:
+        # Pass 2: Render fitted English text strictly inside each visible block's interior path
+        for item, path in visible:
             text_box = self._inscribed_box(path, item=item, ox=ox, oy=oy)
             font, flags, fitted_text = self._fit_font(
                 painter,

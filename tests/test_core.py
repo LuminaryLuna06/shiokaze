@@ -2,24 +2,31 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QFont, QFontMetricsF
 from PySide6.QtWidgets import QApplication
 
+import shiokaze.config as config_mod
+from shiokaze.app import ShiokazeWindow
 from shiokaze.config import Settings
-from shiokaze.overlay import _hyphenate_long_words
+from shiokaze.macos_window import IS_MAC, _ns_window
+from shiokaze.overlay import BubbleOverlay, BubbleOverlayItem, _hyphenate_long_words
+from shiokaze.page_cache import PageCache
 from shiokaze.pipeline import (
     BubblePipeline,
     DetectedBubble,
     _sample_bubble_colors,
     _sort_manga_rtl,
 )
-from shiokaze.translator import TranslationCache, _parse_json_translations, translate_bubbles
+from shiokaze.translator import _CACHE, TranslationCache, _parse_json_translations, translate_bubbles
 
 
 class TestTranslator(unittest.TestCase):
@@ -72,6 +79,233 @@ class TestTranslator(unittest.TestCase):
         cache.put(("c",), ["3"])
         self.assertIsNone(cache.get(("b",)))
         self.assertEqual(cache.get(("a",)), ["1"])
+
+    def test_translation_context_injected_and_cache_isolated(self) -> None:
+        captured_payloads = []
+
+        class FakeResp:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"content": [{"type": "text", "text": '{"translations":[{"id":0,"en":"She is fine."}]}'}]}
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, json=None, headers=None):
+                captured_payloads.append(json)
+                return FakeResp()
+
+        _CACHE._store.clear()
+        base = Settings(
+            provider="claude",
+            anthropic_api_key="sk-ant-test",
+            claude_model="claude-sonnet-4-6",
+            translation_context="Akira is female (she/her).",
+        )
+        with patch("shiokaze.translator.httpx.Client", FakeClient):
+            out1 = translate_bubbles(["アキラは大丈夫"], base)
+            self.assertEqual(out1, ["She is fine."])
+            self.assertIn("Akira is female (she/her).", captured_payloads[0]["system"])
+
+            # Updating context must bypass cache and include the new guidance
+            updated = Settings(
+                provider="claude",
+                anthropic_api_key="sk-ant-test",
+                claude_model="claude-sonnet-4-6",
+                translation_context="Akira is male (he/him).",
+            )
+            translate_bubbles(["アキラは大丈夫"], updated)
+            self.assertEqual(len(captured_payloads), 2)
+            self.assertIn("Akira is male (he/him).", captured_payloads[1]["system"])
+
+
+class TestSettingsAndWindow(unittest.TestCase):
+    def test_settings_round_trip_context_and_always_on_top(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ):
+                s = Settings(always_on_top=False, translation_context="Ren = male; Yuki = senpai")
+                s.save()
+                loaded = Settings.load()
+                self.assertFalse(loaded.always_on_top)
+                self.assertEqual(loaded.translation_context, "Ren = male; Yuki = senpai")
+
+    def test_window_light_theme_floating_and_context_ui(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    self.assertIn("#f4f9ff", win.styleSheet())
+                    self.assertTrue(bool(win.windowFlags() & Qt.WindowStaysOnTopHint))
+                    self.assertTrue(win.always_on_top_check.isChecked())
+
+                    win.context_input.setPlainText("Hero = male, formal speech")
+                    win._save_settings_from_ui()
+                    self.assertEqual(Settings.load().translation_context, "Hero = male, formal speech")
+
+                    win.always_on_top_check.setChecked(False)
+                    self.assertFalse(bool(win.windowFlags() & Qt.WindowStaysOnTopHint))
+                    self.assertFalse(Settings.load().always_on_top)
+
+                    self.assertTrue(win.hover_hide_check.isChecked())
+                    win.hover_hide_check.setChecked(False)
+                    self.assertFalse(win.overlay.hide_on_hover)
+                    self.assertFalse(Settings.load().hide_bubble_on_hover)
+                finally:
+                    win.close()
+
+    def test_overlay_hides_only_hovered_bubble(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        screen = _app.primaryScreen()
+        geo = screen.geometry()
+        overlay = BubbleOverlay(screen, hide_on_hover=True)
+        try:
+            items = [
+                BubbleOverlayItem(
+                    x=geo.x() + 100,
+                    y=geo.y() + 100,
+                    w=120,
+                    h=80,
+                    bg_rgb=(255, 255, 255),
+                    fg_rgb=(0, 0, 0),
+                    text="First",
+                ),
+                BubbleOverlayItem(
+                    x=geo.x() + 400,
+                    y=geo.y() + 100,
+                    w=120,
+                    h=80,
+                    bg_rgb=(255, 255, 255),
+                    fg_rgb=(0, 0, 0),
+                    text="Second",
+                ),
+            ]
+            overlay.set_items(items)
+
+            # Cursor inside first bubble hides only index 0
+            overlay._update_hover_for_global_pos(QPoint(geo.x() + 150, geo.y() + 140))
+            self.assertEqual(overlay._hovered_indices, {0})
+
+            # Disabling hide_on_hover restores all bubbles immediately
+            overlay.set_hide_on_hover(False)
+            self.assertEqual(overlay._hovered_indices, set())
+
+            # Re-enabling and moving cursor outside keeps all bubbles visible
+            overlay.set_hide_on_hover(True)
+            overlay._update_hover_for_global_pos(QPoint(geo.x() + 150, geo.y() + 140))
+            self.assertEqual(overlay._hovered_indices, {0})
+            overlay._update_hover_for_global_pos(QPoint(geo.x() + 20, geo.y() + 20))
+            self.assertEqual(overlay._hovered_indices, set())
+        finally:
+            overlay.close()
+
+    def test_overlay_stays_visible_when_app_unfocused(self) -> None:
+        if not IS_MAC:
+            self.skipTest("macOS-specific NSWindow/NSPanel behavior")
+        _app = QApplication.instance() or QApplication([])
+        overlay = BubbleOverlay(_app.primaryScreen())
+        try:
+            overlay.show()
+            ns_win = _ns_window(overlay)
+            self.assertIsNotNone(ns_win)
+            self.assertFalse(bool(ns_win.hidesOnDeactivate()))
+            self.assertFalse(bool(ns_win.canHide()))
+        finally:
+            overlay.close()
+
+
+class TestPageCache(unittest.TestCase):
+    def test_thumbnail_cache_hit_jitter_local_miss_and_lru(self) -> None:
+        cache = PageCache(max_entries=2)
+        scope = (None, "claude", "claude-sonnet-4-6", "", 0.3)
+        origin = (0, 0)
+
+        page1 = np.full((160, 240), 240, dtype=np.int16)
+        page1[20:60, 30:80] = 20
+        item1 = [BubbleOverlayItem(30, 20, 50, 40, (255, 255, 255), (0, 0, 0), "Page 1")]
+        cache.put(page1, origin, scope, item1)
+
+        # Tiny 2x2 cursor/anti-aliasing jitter still hits
+        jitter = page1.copy()
+        jitter[5:7, 5:7] = 0
+        hit = cache.lookup(jitter, origin, scope)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0].text, "Page 1")
+
+        # Localized small-bubble edit must MISS despite low global diff
+        edited = page1.copy()
+        edited[120:136, 180:204] = 10
+        self.assertIsNone(cache.lookup(edited, origin, scope))
+
+        # Changing context scope must MISS
+        other_scope = (None, "claude", "claude-sonnet-4-6", "Ren = male", 0.3)
+        self.assertIsNone(cache.lookup(page1, origin, other_scope))
+
+        # LRU eviction when inserting 2 more distinct pages
+        page2 = np.full((160, 240), 100, dtype=np.int16)
+        page3 = np.full((160, 240), 180, dtype=np.int16)
+        cache.put(page2, origin, scope, [BubbleOverlayItem(0, 0, 10, 10, (0, 0, 0), (255, 255, 255), "Page 2")])
+        cache.put(page3, origin, scope, [BubbleOverlayItem(0, 0, 10, 10, (0, 0, 0), (255, 255, 255), "Page 3")])
+        self.assertIsNone(cache.lookup(page1, origin, scope))
+        self.assertIsNotNone(cache.lookup(page2, origin, scope))
+        self.assertIsNotNone(cache.lookup(page3, origin, scope))
+
+    def test_window_capture_uses_page_cache_before_ocr(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    img = Image.new("RGB", (600, 400), (245, 245, 245))
+                    fake_bubble = DetectedBubble(0, 50, 50, 100, 80, 0.95, "おはよう", (255, 255, 255), (0, 0, 0))
+                    emitted = []
+                    win.bubbles_ready.connect(lambda items, msg: emitted.append((items, msg)))
+
+                    with patch("shiokaze.app.capture_screen", return_value=(img, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", return_value=[fake_bubble]
+                    ) as mock_ocr, patch(
+                        "shiokaze.app.translate_bubbles", return_value=["Morning!"]
+                    ) as mock_tr:
+                        win._run_capture_and_translate()
+                        _app.processEvents()
+                        self.assertEqual(mock_ocr.call_count, 1)
+                        self.assertEqual(mock_tr.call_count, 1)
+
+                        # Second capture of the same page must bypass OCR and API completely
+                        win._run_capture_and_translate()
+                        _app.processEvents()
+                        self.assertEqual(mock_ocr.call_count, 1)
+                        self.assertEqual(mock_tr.call_count, 1)
+                        self.assertEqual(len(emitted), 2)
+                        self.assertEqual(emitted[1][0][0].text, "Morning!")
+                        self.assertIn("cache hit", emitted[1][1])
+                finally:
+                    win.close()
 
 
 class TestPipelineHelpers(unittest.TestCase):

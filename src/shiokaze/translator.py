@@ -23,6 +23,19 @@ _SYSTEM_PROMPT = (
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
+def _build_system_prompt(context: str) -> str:
+    """Append user-supplied series/character/pronoun context to the base system prompt."""
+    cleaned = context.strip()
+    if not cleaned:
+        return _SYSTEM_PROMPT
+    return (
+        f"{_SYSTEM_PROMPT}\n\n"
+        "User-provided series context & glossary (follow strictly for character names, genders, "
+        "pronouns, honorifics, relationships, and tone):\n"
+        f"{cleaned}"
+    )
+
+
 class TranslationError(RuntimeError):
     """Raised when translation fails due to configuration or API errors."""
 
@@ -76,7 +89,12 @@ def _parse_json_translations(raw_text: str, count: int) -> list[str]:
     return [mapped.get(i, "") for i in range(count)]
 
 
-def _translate_claude(jp_texts: list[str], api_key: str, model: str) -> list[str]:
+def _translate_claude(
+    jp_texts: list[str],
+    api_key: str,
+    model: str,
+    system_prompt: str,
+) -> list[str]:
     if not api_key.strip():
         raise TranslationError("Anthropic API key is missing. Add it in Shiokaze settings.")
 
@@ -84,7 +102,7 @@ def _translate_claude(jp_texts: list[str], api_key: str, model: str) -> list[str
     body = {
         "model": model.strip(),
         "max_tokens": 2048,
-        "system": _SYSTEM_PROMPT,
+        "system": system_prompt,
         "messages": [
             {
                 "role": "user",
@@ -114,7 +132,12 @@ def _translate_claude(jp_texts: list[str], api_key: str, model: str) -> list[str
     return _parse_json_translations(raw_text, len(jp_texts))
 
 
-def _translate_gemini(jp_texts: list[str], api_key: str, model: str) -> list[str]:
+def _translate_gemini(
+    jp_texts: list[str],
+    api_key: str,
+    model: str,
+    system_prompt: str,
+) -> list[str]:
     if not api_key.strip():
         raise TranslationError("Gemini API key is missing. Add it in Shiokaze settings.")
 
@@ -122,7 +145,7 @@ def _translate_gemini(jp_texts: list[str], api_key: str, model: str) -> list[str
     model_id = model.strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
     body = {
-        "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [
             {
                 "role": "user",
@@ -161,15 +184,17 @@ def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
 
     provider = settings.provider
     model = settings.claude_model if provider == "claude" else settings.gemini_model
-    cache_key = (provider, model, tuple(jp_texts))
+    context = settings.translation_context.strip()
+    cache_key = (provider, model, context, tuple(jp_texts))
     cached = _CACHE.get(cache_key)
     if cached is not None:
         return cached
 
+    system_prompt = _build_system_prompt(context)
     if provider == "claude":
-        result = _translate_claude(jp_texts, settings.anthropic_api_key, model)
+        result = _translate_claude(jp_texts, settings.anthropic_api_key, model, system_prompt)
     elif provider == "gemini":
-        result = _translate_gemini(jp_texts, settings.gemini_api_key, model)
+        result = _translate_gemini(jp_texts, settings.gemini_api_key, model, system_prompt)
     else:
         raise TranslationError(f"Unsupported provider: {provider}")
 
