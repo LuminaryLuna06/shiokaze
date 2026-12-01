@@ -1,4 +1,5 @@
 """Transparent, click-through macOS overlay that renders English translations inside manga bubbles."""
+
 from __future__ import annotations
 
 import math
@@ -117,6 +118,7 @@ class BubbleOverlay(QWidget):
             | Qt.WindowStaysOnTopHint
             | Qt.Tool
             | Qt.WindowTransparentForInput
+            | Qt.NoDropShadowWindowHint
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -185,10 +187,13 @@ class BubbleOverlay(QWidget):
             self._check_hover()
 
     def set_items(self, items: list[BubbleOverlayItem]) -> None:
+        if not items:
+            self.clear_items()
+            return
         self.items = items
         self._hovered_indices.clear()
         self._rebuild_cached_paths()
-        if items and not self.hidden_by_user:
+        if not self.hidden_by_user and not self.isVisible():
             self.show()
             hide_from_capture(self, True)
             configure_overlay_window(self)
@@ -202,6 +207,7 @@ class BubbleOverlay(QWidget):
         self._hovered_indices.clear()
         self._sync_hover_timer()
         self.update()
+        self.hide()
 
     def set_suppressed(self, suppressed: bool) -> None:
         self.hidden_by_user = suppressed
@@ -337,7 +343,9 @@ class BubbleOverlay(QWidget):
     ) -> tuple[QFont, int, str]:
         """Find largest pixel-sized font fitting inside `box` and `path`, hyphenating only if needed."""
         low = max(6, self.min_font_size)
-        bubble_scale_cap = max(12, int(round(math.sqrt(max(1.0, box.width() * box.height())) * 0.21)))
+        bubble_scale_cap = max(
+            12, int(round(math.sqrt(max(1.0, box.width() * box.height())) * 0.21))
+        )
         high = max(low, min(self.max_font_size, bubble_scale_cap))
         best_flags = Qt.AlignCenter | Qt.TextWordWrap
 
@@ -349,11 +357,16 @@ class BubbleOverlay(QWidget):
             painter.setFont(candidate)
             fm = QFontMetricsF(candidate)
             # Check single-word widths too so Qt doesn't silently clip a long word horizontally
-            words_ok = all(fm.horizontalAdvance(w) <= box.width() - 2 for w in text.split())
+            words_ok = all(
+                fm.horizontalAdvance(w) <= box.width() - 2 for w in text.split()
+            )
             if not words_ok:
                 continue
             bounds = painter.boundingRect(box, best_flags, text)
-            fits_box = bounds.width() <= box.width() - 2 and bounds.height() <= box.height() - 2
+            fits_box = (
+                bounds.width() <= box.width() - 2
+                and bounds.height() <= box.height() - 2
+            )
             fits_path = path is None or self._bounds_inside_path(bounds, path)
             if fits_box and fits_path:
                 return candidate, best_flags, text
@@ -376,13 +389,21 @@ class BubbleOverlay(QWidget):
         fallback.setPixelSize(max(6, low))
         fallback.setWeight(QFont.Weight.Medium)
         fm = QFontMetricsF(fallback)
-        return fallback, best_flags, _hyphenate_long_words(fm, text, max(12.0, box.width() - 3))
+        return (
+            fallback,
+            best_flags,
+            _hyphenate_long_words(fm, text, max(12.0, box.width() - 3)),
+        )
 
     def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setCompositionMode(QPainter.CompositionMode_Clear)
+        painter.fillRect(self.rect(), Qt.transparent)
+
         if self.hidden_by_user or not self.items:
             return
 
-        painter = QPainter(self)
+        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
 

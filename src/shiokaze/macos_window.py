@@ -1,4 +1,5 @@
 """macOS-specific window utilities and screen capture helpers."""
+
 from __future__ import annotations
 
 import sys
@@ -38,6 +39,7 @@ def configure_overlay_window(widget) -> None:
         if win is not None:
             win.setHidesOnDeactivate_(False)
             win.setCanHide_(False)
+            win.setHasShadow_(False)
             win.setCollectionBehavior_((1 << 0) | (1 << 4) | (1 << 8))
             win.setLevel_(25)  # NSStatusWindowLevel
     except Exception:
@@ -62,7 +64,9 @@ def configure_control_window(widget, always_on_top: bool = True) -> None:
         pass
 
 
-def capture_screen(region: list[int] | None = None) -> tuple[Image.Image, tuple[int, int]]:
+def capture_screen(
+    region: list[int] | None = None,
+) -> tuple[Image.Image, tuple[int, int]]:
     """Capture the given [left, top, width, height] region or the primary display.
 
     Returns (RGB PIL.Image, (origin_x, origin_y)) in logical screen coordinates.
@@ -86,7 +90,9 @@ def downsample_gray(img: Image.Image, max_side: int = 240) -> np.ndarray:
     """Return a fast downsampled grayscale array for cheap change detection."""
     w, h = img.size
     scale = min(1.0, max_side / max(w, h))
-    small = img.resize((max(16, int(w * scale)), max(16, int(h * scale))), Image.Resampling.BILINEAR)
+    small = img.resize(
+        (max(16, int(w * scale)), max(16, int(h * scale))), Image.Resampling.BILINEAR
+    )
     return np.asarray(small.convert("L"), dtype=np.int16)
 
 

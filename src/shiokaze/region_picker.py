@@ -1,4 +1,5 @@
 """Full-screen region selection overlay for Shiokaze."""
+
 from __future__ import annotations
 
 from PySide6.QtCore import QRect, Qt, Signal
@@ -11,7 +12,9 @@ from .macos_window import configure_overlay_window, hide_from_capture
 class RegionPicker(QWidget):
     """Let the user drag a capture rectangle or press F for full screen."""
 
-    picked = Signal(object)  # list[int] [left, top, width, height] or None for full screen
+    picked = Signal(
+        object
+    )  # list[int] [left, top, width, height] or None for full screen
 
     MIN_SIZE = 40
 
@@ -62,12 +65,14 @@ class RegionPicker(QWidget):
         self.hide()
         if rect.width() >= self.MIN_SIZE and rect.height() >= self.MIN_SIZE:
             geo = self.screen_.geometry()
-            self.picked.emit([
-                int(geo.x() + rect.x()),
-                int(geo.y() + rect.y()),
-                int(rect.width()),
-                int(rect.height()),
-            ])
+            self.picked.emit(
+                [
+                    int(geo.x() + rect.x()),
+                    int(geo.y() + rect.y()),
+                    int(rect.width()),
+                    int(rect.height()),
+                ]
+            )
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key_Escape:
@@ -78,19 +83,39 @@ class RegionPicker(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.fillRect(0, 0, self.width(), self.height(), QColor(10, 14, 24, 115))
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.fillRect(0, 0, self.width(), self.height(), QColor(15, 23, 42, 105))
         sel = self._selection()
         if sel.isValid() and not sel.isNull():
             painter.setCompositionMode(QPainter.CompositionMode_Clear)
             painter.fillRect(sel, Qt.transparent)
             painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            painter.setPen(QColor(90, 185, 255))
+            pen = painter.pen()
+            pen.setColor(QColor(14, 165, 233))
+            pen.setWidth(2)
+            painter.setPen(pen)
             painter.drawRect(sel)
+
+            dim_text = f"{sel.width()} × {sel.height()}"
+            badge = QRect(
+                sel.right() - 92, min(self.height() - 34, sel.bottom() + 8), 92, 24
+            )
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 235))
+            painter.drawRoundedRect(badge, 6, 6)
+            painter.setPen(QColor(15, 23, 42))
+            painter.setFont(QFont(".AppleSystemUIFont", 11, QFont.Weight.DemiBold))
+            painter.drawText(badge, Qt.AlignCenter, dim_text)
         else:
-            painter.setPen(QColor(235, 245, 255))
-            painter.setFont(QFont("Arial", 15, QFont.Weight.Bold))
+            pill_w = min(560, self.width() - 40)
+            pill = QRect((self.width() - pill_w) // 2, 28, pill_w, 42)
+            painter.setPen(QColor(226, 234, 242))
+            painter.setBrush(QColor(255, 255, 255, 240))
+            painter.drawRoundedRect(pill, 12, 12)
+            painter.setPen(QColor(15, 23, 42))
+            painter.setFont(QFont(".AppleSystemUIFont", 13, QFont.Weight.DemiBold))
             painter.drawText(
-                QRect(0, 0, self.width(), 90),
+                pill,
                 Qt.AlignCenter,
-                "Drag a manga reading region  •  Press F for Full Screen  •  Esc to Cancel",
+                "Drag a reading area  •  F for Full Screen  •  Esc to cancel",
             )

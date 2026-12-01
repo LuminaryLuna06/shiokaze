@@ -1,4 +1,5 @@
 """Configuration, model path discovery, and persistent user settings for Shiokaze."""
+
 from __future__ import annotations
 
 import json
@@ -25,13 +26,20 @@ class Settings:
     gemini_api_key: str = ""
     claude_model: str = "claude-sonnet-4-6"
     gemini_model: str = "gemini-2.5-flash"
+    thinking_enabled: bool = False
+    thinking_effort: str = "medium"
+    temperature_enabled: bool = False
+    temperature: float = 0.2
     live_interval_ms: int = 750
     bubble_confidence: float = 0.30
     hide_from_capture: bool = True
     always_on_top: bool = True
     hide_bubble_on_hover: bool = True
+    split_two_page_spread: bool = True
     translation_context: str = ""
-    region: list[int] | None = None  # [left, top, width, height] in logical points, or None for full screen
+    region: list[int] | None = (
+        None  # [left, top, width, height] in logical points, or None for full screen
+    )
     font_family: str = "Arial"
     min_font_size: int = 6
     max_font_size: int = 28
@@ -53,7 +61,9 @@ class Settings:
         if not settings.anthropic_api_key:
             settings.anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         if not settings.gemini_api_key:
-            settings.gemini_api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY", "")
+            settings.gemini_api_key = os.environ.get(
+                "GEMINI_API_KEY"
+            ) or os.environ.get("GOOGLE_API_KEY", "")
         return settings
 
     def save(self) -> None:

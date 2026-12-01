@@ -1,4 +1,5 @@
 """In-memory thumbnail-based page cache to restore previously read manga pages instantly."""
+
 from __future__ import annotations
 
 import threading

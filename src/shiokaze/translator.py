@@ -1,4 +1,5 @@
 """Batch Japanese-to-English manga translation via Anthropic Claude and Google Gemini."""
+
 from __future__ import annotations
 
 import json
@@ -89,17 +90,85 @@ def _parse_json_translations(raw_text: str, count: int) -> list[str]:
     return [mapped.get(i, "") for i in range(count)]
 
 
+_VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+_GEMINI_25_EFFORT_BUDGETS = {
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 12288,
+    "max": 16384,
+}
+
+
+def _normalize_effort(effort: str) -> str:
+    val = (effort or "medium").strip().lower()
+    return val if val in _VALID_EFFORTS else "medium"
+
+
+def _claude_thinking_payload(model: str, effort: str) -> tuple[dict, dict, int]:
+    """Return `(thinking, output_config, max_tokens)` tailored to the Claude model family."""
+    m = model.strip().lower()
+    norm = _normalize_effort(effort)
+    supports_max = "opus" in m or bool(re.search(r"(?:opus|sonnet|claude)-5", m))
+    # `max` is supported on Opus 4.6+ and 5.x series; Haiku & 4.5/4.6 Sonnet cap at `high`
+    if norm == "max" and not supports_max:
+        norm = "high"
+    elif norm == "xhigh" and "haiku" in m:
+        norm = "high"
+    return {"type": "adaptive"}, {"effort": norm}, 4096
+
+
+def _gemini_thinking_config(model: str, thinking_enabled: bool, effort: str) -> tuple[dict | None, int]:
+    """Return `(thinkingConfig, maxOutputTokens)` appropriate for Gemini 2.5 vs 3+/4+ vs legacy."""
+    m = model.strip().lower()
+    norm = _normalize_effort(effort)
+
+    # Legacy Gemini 1.5 / 2.0 do not support thinkingConfig
+    if "1.5" in m or "2.0" in m:
+        return None, 2048
+
+    # Gemini 2.5 uses numeric `thinkingBudget`
+    if "2.5" in m:
+        if thinking_enabled:
+            budget = _GEMINI_25_EFFORT_BUDGETS[norm]
+            return {"thinkingBudget": budget}, max(4096, budget + 2048)
+        # 2.5 Pro forbids thinkingBudget=0 (min 128); Flash / Flash-Lite support 0
+        if "flash" in m:
+            return {"thinkingBudget": 0}, 2048
+        return None, 2048
+
+    # Gemini 3 / 4+ uses `thinkingLevel`
+    if thinking_enabled:
+        if norm == "max":
+            level = "xhigh" if "gemini-4" in m else "high"
+        elif norm == "xhigh" and "gemini-4" not in m:
+            level = "high"
+        else:
+            level = norm
+        return {"thinkingLevel": level}, 4096
+
+    if "flash" in m:
+        return {"thinkingLevel": "minimal"}, 2048
+    return None, 2048
+
+
 def _translate_claude(
     jp_texts: list[str],
     api_key: str,
     model: str,
     system_prompt: str,
+    thinking_enabled: bool = False,
+    thinking_effort: str = "medium",
+    temperature: float | None = None,
 ) -> list[str]:
     if not api_key.strip():
-        raise TranslationError("Anthropic API key is missing. Add it in Shiokaze settings.")
+        raise TranslationError(
+            "Anthropic API key is missing. Add it in Shiokaze settings."
+        )
 
     payload_items = [{"id": i, "jp": text} for i, text in enumerate(jp_texts)]
-    body = {
+    body: dict = {
         "model": model.strip(),
         "max_tokens": 2048,
         "system": system_prompt,
@@ -110,6 +179,13 @@ def _translate_claude(
             }
         ],
     }
+    if thinking_enabled:
+        thinking_cfg, output_cfg, max_tok = _claude_thinking_payload(model, thinking_effort)
+        body["thinking"] = thinking_cfg
+        body["output_config"] = output_cfg
+        body["max_tokens"] = max_tok
+    elif temperature is not None:
+        body["temperature"] = round(max(0.0, min(1.0, float(temperature))), 2)
     headers = {
         "x-api-key": api_key.strip(),
         "anthropic-version": "2023-06-01",
@@ -117,7 +193,9 @@ def _translate_claude(
     }
 
     with httpx.Client(timeout=45.0) as client:
-        resp = client.post("https://api.anthropic.com/v1/messages", json=body, headers=headers)
+        resp = client.post(
+            "https://api.anthropic.com/v1/messages", json=body, headers=headers
+        )
 
     if resp.status_code >= 400:
         raise TranslationError(f"Claude API {resp.status_code}: {resp.text[:300]}")
@@ -137,25 +215,39 @@ def _translate_gemini(
     api_key: str,
     model: str,
     system_prompt: str,
+    thinking_enabled: bool = False,
+    thinking_effort: str = "medium",
+    temperature: float | None = None,
 ) -> list[str]:
     if not api_key.strip():
-        raise TranslationError("Gemini API key is missing. Add it in Shiokaze settings.")
+        raise TranslationError(
+            "Gemini API key is missing. Add it in Shiokaze settings."
+        )
 
     payload_items = [{"id": i, "jp": text} for i, text in enumerate(jp_texts)]
     model_id = model.strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+    thinking_cfg, max_out = _gemini_thinking_config(model_id, thinking_enabled, thinking_effort)
+    gen_cfg: dict = {
+        "responseMimeType": "application/json",
+        "maxOutputTokens": max_out,
+    }
+    if thinking_cfg is not None:
+        gen_cfg["thinkingConfig"] = thinking_cfg
+    if not thinking_enabled and temperature is not None:
+        gen_cfg["temperature"] = round(max(0.0, min(2.0, float(temperature))), 2)
+
     body = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": json.dumps({"bubbles": payload_items}, ensure_ascii=False)}],
+                "parts": [
+                    {"text": json.dumps({"bubbles": payload_items}, ensure_ascii=False)}
+                ],
             }
         ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "maxOutputTokens": 2048,
-        },
+        "generationConfig": gen_cfg,
     }
     headers = {
         "x-goog-api-key": api_key.strip(),
@@ -173,7 +265,7 @@ def _translate_gemini(
     if not candidates:
         raise TranslationError("Gemini returned no candidates.")
     parts = candidates[0].get("content", {}).get("parts", [])
-    raw_text = "\n".join(p.get("text", "") for p in parts if "text" in p)
+    raw_text = "\n".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
     return _parse_json_translations(raw_text, len(jp_texts))
 
 
@@ -185,16 +277,48 @@ def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
     provider = settings.provider
     model = settings.claude_model if provider == "claude" else settings.gemini_model
     context = settings.translation_context.strip()
-    cache_key = (provider, model, context, tuple(jp_texts))
+    thinking_enabled = bool(settings.thinking_enabled)
+    thinking_effort = _normalize_effort(settings.thinking_effort) if thinking_enabled else "off"
+    effective_temp = (
+        round(float(settings.temperature), 2)
+        if (settings.temperature_enabled and not thinking_enabled)
+        else None
+    )
+
+    cache_key = (
+        provider,
+        model,
+        context,
+        thinking_enabled,
+        thinking_effort,
+        effective_temp,
+        tuple(jp_texts),
+    )
     cached = _CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     system_prompt = _build_system_prompt(context)
     if provider == "claude":
-        result = _translate_claude(jp_texts, settings.anthropic_api_key, model, system_prompt)
+        result = _translate_claude(
+            jp_texts,
+            settings.anthropic_api_key,
+            model,
+            system_prompt,
+            thinking_enabled=thinking_enabled,
+            thinking_effort=thinking_effort,
+            temperature=effective_temp,
+        )
     elif provider == "gemini":
-        result = _translate_gemini(jp_texts, settings.gemini_api_key, model, system_prompt)
+        result = _translate_gemini(
+            jp_texts,
+            settings.gemini_api_key,
+            model,
+            system_prompt,
+            thinking_enabled=thinking_enabled,
+            thinking_effort=thinking_effort,
+            temperature=effective_temp,
+        )
     else:
         raise TranslationError(f"Unsupported provider: {provider}")
 

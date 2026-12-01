@@ -3,6 +3,7 @@
 Uses AppKit monitors on Qt's main Cocoa run loop rather than pynput's background
 CGEventTap thread, avoiding PyObjC/GIL SIGSEGV crashes on macOS.
 """
+
 from __future__ import annotations
 
 import sys
@@ -73,8 +74,10 @@ class GlobalHotkeys(QObject):
                 self._handle_event(event)
                 return event
 
-            self._global_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
-                NSEventMaskKeyDown, on_global
+            self._global_monitor = (
+                NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+                    NSEventMaskKeyDown, on_global
+                )
             )
             self._local_monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
                 NSEventMaskKeyDown, on_local

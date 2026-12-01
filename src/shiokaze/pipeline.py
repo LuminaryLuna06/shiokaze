@@ -1,4 +1,5 @@
 """Local ML pipeline: Koharu-style text-block detection (RT-DETR-v2), exact bubble interior contours, and manga-ocr on MPS."""
+
 from __future__ import annotations
 
 import re
@@ -56,7 +57,9 @@ def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
     return inter / float(area_a + area_b - inter)
 
 
-def _overlap_ratio_min(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+def _overlap_ratio_min(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> float:
     """Intersection divided by the smaller box area (catches nested/duplicate detections)."""
     ax1, ay1, ax2, ay2 = a
     bx1, by1, bx2, by2 = b
@@ -70,7 +73,9 @@ def _overlap_ratio_min(a: tuple[int, int, int, int], b: tuple[int, int, int, int
     return inter / float(min_area)
 
 
-def _sample_bubble_colors(crop_rgb: np.ndarray) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+def _sample_bubble_colors(
+    crop_rgb: np.ndarray,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Sample dominant background color inside a text block and matching high-contrast ink color."""
     if crop_rgb.size == 0:
         return (255, 255, 255), (20, 20, 20)
@@ -181,8 +186,10 @@ def _extract_bubble_contour(
 
     # Voronoi partition when multiple text blocks share the same ROI (e.g. conjoined bubbles)
     others = [
-        b for b in all_text_boxes
-        if b != own_box and not (b[2] <= rx1 or b[0] >= rx2 or b[3] <= ry1 or b[1] >= ry2)
+        b
+        for b in all_text_boxes
+        if b != own_box
+        and not (b[2] <= rx1 or b[0] >= rx2 or b[3] <= ry1 or b[1] >= ry2)
     ]
     if others:
         rh, rw = part.shape
@@ -195,7 +202,7 @@ def _extract_bubble_contour(
             odx = np.maximum(0, np.maximum(ox1 - xx, xx - ox2))
             ody = np.maximum(0, np.maximum(oy1 - yy, yy - oy2))
             od2 = odx * odx + ody * ody
-            voronoi &= (own_d2 <= od2)
+            voronoi &= own_d2 <= od2
         part = np.where(voronoi, part, 0).astype(np.uint8)
 
     p_contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -214,8 +221,120 @@ def _extract_bubble_contour(
         pts_local = c.reshape(-1, 2)
 
     bx, by, bw, bh = cv2.boundingRect(c)
-    screen_poly = [(float(px + rx1 + origin_x), float(py + ry1 + origin_y)) for px, py in pts_local]
+    screen_poly = [
+        (float(px + rx1 + origin_x), float(py + ry1 + origin_y)) for px, py in pts_local
+    ]
     return screen_poly, (rx1 + bx, ry1 + by, rx1 + bx + bw, ry1 + by + bh)
+
+
+def _sort_boxes_rtl(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Order `(x1, y1, x2, y2)` rectangles in Japanese right-to-left, top-to-bottom bands."""
+    if not boxes:
+        return []
+    sorted_y = sorted(boxes, key=lambda b: b[1])
+    rows: list[list[tuple[int, int, int, int]]] = []
+    for box in sorted_y:
+        bh = max(1, box[3] - box[1])
+        b_cy = (box[1] + box[3]) * 0.5
+        placed = False
+        for row in rows:
+            ref = row[0]
+            ref_h = max(1, ref[3] - ref[1])
+            ref_cy = (ref[1] + ref[3]) * 0.5
+            if abs(b_cy - ref_cy) <= max(ref_h, bh) * 0.55:
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+    ordered: list[tuple[int, int, int, int]] = []
+    for row in rows:
+        row.sort(key=lambda b: -((b[0] + b[2]) * 0.5))
+        ordered.extend(row)
+    return ordered
+
+
+def detect_panels(
+    img_np: np.ndarray,
+    x_bounds: tuple[int, int] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """Detect rectangular manga panel frames via OpenCV edge/gutter contours, ordered RTL."""
+    img_h, img_w = img_np.shape[:2]
+    x0, x1 = (max(0, x_bounds[0]), min(img_w, x_bounds[1])) if x_bounds else (0, img_w)
+    roi = img_np[:, x0:x1]
+    rw = x1 - x0
+    if rw < 40 or img_h < 40:
+        return []
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY) if roi.ndim == 3 else roi
+    edges = cv2.Canny(gray, 50, 150)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.dilate(edges, kernel, iterations=1)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    roi_area = float(rw * img_h)
+    min_w = max(48, int(rw * 0.12))
+    min_h = max(48, int(img_h * 0.09))
+    cands: list[tuple[int, int, int, int]] = []
+    for c in contours:
+        bx, by, bw, bh = cv2.boundingRect(c)
+        area = bw * bh
+        if bw < min_w or bh < min_h:
+            continue
+        if area < roi_area * 0.02 or area > roi_area * 0.90:
+            continue
+        cands.append((x0 + bx, by, x0 + bx + bw, by + bh))
+
+    # Deduplicate overlapping panel rectangles, keeping larger outer frames
+    cands.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    kept: list[tuple[int, int, int, int]] = []
+    for box in cands:
+        if any(_overlap_ratio_min(box, ex) > 0.78 for ex in kept):
+            continue
+        kept.append(box)
+    return _sort_boxes_rtl(kept)
+
+
+def detect_spread_split(
+    img_np: np.ndarray,
+    boxes: list[tuple[int, int, int, int]] | None = None,
+) -> int | None:
+    """Return center gutter X-coordinate if `img_np` looks like a 2-page manga spread, else None."""
+    img_h, img_w = img_np.shape[:2]
+    if img_w < img_h * 1.05 or img_w < 200:
+        return None
+
+    gray = (cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY) if img_np.ndim == 3 else img_np).astype(np.float32)
+    x_start = max(1, int(img_w * 0.38))
+    x_end = min(img_w - 1, int(img_w * 0.62))
+    if x_end <= x_start:
+        return None
+
+    col_stds = gray[:, x_start:x_end].std(axis=0)
+    col_edges = np.abs(gray[:, x_start + 1 : x_end + 1] - gray[:, x_start - 1 : x_end - 1]).mean(axis=0)
+
+    best_x = None
+    best_score = float("inf")
+    for idx, x in enumerate(range(x_start, x_end)):
+        box_hits = sum(1 for bx1, _by1, bx2, _by2 in (boxes or ()) if bx1 < x < bx2)
+        center_pen = abs(x - img_w * 0.5) / float(img_w)
+        score = box_hits * 1000.0 + float(col_stds[idx]) + float(col_edges[idx]) * 1.5 + center_pen * 35.0
+        if score < best_score:
+            best_score = score
+            best_x = x
+
+    if best_x is None:
+        return None
+
+    if boxes is not None:
+        if len(boxes) < 3:
+            return None
+        has_right = any(((b[0] + b[2]) * 0.5) >= best_x for b in boxes)
+        has_left = any(((b[0] + b[2]) * 0.5) < best_x for b in boxes)
+        if not (has_right and has_left):
+            return None
+
+    return best_x
 
 
 def _sort_manga_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
@@ -245,6 +364,51 @@ def _sort_manga_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
     return ordered
 
 
+def sort_bubbles_with_panels(
+    bubbles: list[DetectedBubble],
+    panels: list[tuple[int, int, int, int]],
+    origin: tuple[int, int] = (0, 0),
+) -> list[DetectedBubble]:
+    """Order bubbles panel-by-panel (RTL), then RTL within each panel."""
+    if not bubbles or not panels:
+        return _sort_manga_rtl(bubbles)
+
+    ox, oy = origin
+    buckets: list[list[DetectedBubble]] = [[] for _ in panels]
+    unassigned: list[DetectedBubble] = []
+
+    for b in bubbles:
+        lx1, ly1 = b.x - ox, b.y - oy
+        lx2, ly2 = lx1 + b.w, ly1 + b.h
+        cx, cy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
+        best_p = -1
+        best_ratio = 0.0
+        b_area = max(1, b.w * b.h)
+        for p_idx, (px1, py1, px2, py2) in enumerate(panels):
+            if px1 <= cx <= px2 and py1 <= cy <= py2:
+                best_p = p_idx
+                break
+            inter = max(0, min(lx2, px2) - max(lx1, px1)) * max(0, min(ly2, py2) - max(ly1, py1))
+            ratio = inter / float(b_area)
+            if ratio >= 0.40 and ratio > best_ratio:
+                best_ratio = ratio
+                best_p = p_idx
+        if best_p >= 0:
+            buckets[best_p].append(b)
+        else:
+            unassigned.append(b)
+
+    ordered: list[DetectedBubble] = []
+    for bucket in buckets:
+        if bucket:
+            ordered.extend(_sort_manga_rtl(bucket))
+    if unassigned:
+        ordered.extend(_sort_manga_rtl(unassigned))
+    for idx, b in enumerate(ordered):
+        b.index = idx
+    return ordered
+
+
 class BubblePipeline:
     """Thread-safe lazy loader for RT-DETR text/bubble detection and manga-ocr."""
 
@@ -267,27 +431,27 @@ class BubblePipeline:
 
                 model_id = resolve_detector_model_id()
                 self._processor = AutoImageProcessor.from_pretrained(model_id)
-                self._detector = RTDetrV2ForObjectDetection.from_pretrained(model_id).to(self._device).eval()
+                self._detector = (
+                    RTDetrV2ForObjectDetection.from_pretrained(model_id)
+                    .to(self._device)
+                    .eval()
+                )
             if self._ocr is None:
                 from manga_ocr import MangaOcr
 
                 ocr_path = resolve_manga_ocr_path()
                 self._ocr = MangaOcr(pretrained_model_name_or_path=ocr_path)
 
-    def detect_and_ocr(
+    def _detect_raw_boxes(
         self,
         image: Image.Image,
-        origin: tuple[int, int],
         confidence: float = 0.30,
-    ) -> list[DetectedBubble]:
-        """Detect speech-bubble text blocks and free-standing text, then run manga-ocr."""
+    ) -> tuple[list[tuple[int, int, int, int]], list[tuple[float, str, tuple[int, int, int, int]]]]:
+        """Run RT-DETR once and return deduplicated `(bubble_containers, text_candidates)`."""
         self.ensure_loaded()
-        assert self._processor is not None and self._detector is not None and self._ocr is not None
+        assert self._processor is not None and self._detector is not None
 
-        ox, oy = origin
         img_w, img_h = image.size
-        img_np = np.asarray(image)
-
         inputs = self._processor(images=image, return_tensors="pt").to(self._device)
         with torch.no_grad():
             outputs = self._detector(**inputs)
@@ -303,7 +467,9 @@ class BubblePipeline:
         bubble_containers: list[tuple[int, int, int, int]] = []
         text_candidates: list[tuple[float, str, tuple[int, int, int, int]]] = []
 
-        for score, label, box in zip(results["scores"], results["labels"], results["boxes"]):
+        for score, label, box in zip(
+            results["scores"], results["labels"], results["boxes"]
+        ):
             cls_name = id2label[int(label.item())]
             x1, y1, x2, y2 = (int(round(v)) for v in box.tolist())
             x1, y1 = max(0, x1), max(0, y1)
@@ -316,23 +482,44 @@ class BubblePipeline:
             if cls_name == "bubble":
                 bubble_containers.append((x1, y1, x2, y2))
             elif cls_name in ("text_bubble", "text_free"):
-                text_candidates.append((float(score.item()), cls_name, (x1, y1, x2, y2)))
+                text_candidates.append(
+                    (float(score.item()), cls_name, (x1, y1, x2, y2))
+                )
 
         text_candidates.sort(key=lambda item: item[0], reverse=True)
-
         kept_boxes: list[tuple[int, int, int, int]] = []
-        ocr_items: list[tuple[float, str, tuple[int, int, int, int], str]] = []
-
-        for score, cls_name, (x1, y1, x2, y2) in text_candidates:
+        kept_candidates: list[tuple[float, str, tuple[int, int, int, int]]] = []
+        for score, cls_name, box in text_candidates:
             if any(
-                _iou((x1, y1, x2, y2), existing) > 0.40
-                or _overlap_ratio_min((x1, y1, x2, y2), existing) > 0.72
+                _iou(box, existing) > 0.40 or _overlap_ratio_min(box, existing) > 0.72
                 for existing in kept_boxes
             ):
                 continue
+            kept_boxes.append(box)
+            kept_candidates.append((score, cls_name, box))
 
-            kept_boxes.append((x1, y1, x2, y2))
+        return bubble_containers, kept_candidates
 
+    def ocr_candidates(
+        self,
+        image: Image.Image,
+        img_np: np.ndarray,
+        origin: tuple[int, int],
+        bubble_containers: list[tuple[int, int, int, int]],
+        candidates: list[tuple[float, str, tuple[int, int, int, int]]],
+        panels: list[tuple[int, int, int, int]] | None = None,
+    ) -> list[DetectedBubble]:
+        """Run manga-ocr and bubble contour extraction for a subset of detected text candidates."""
+        self.ensure_loaded()
+        assert self._ocr is not None
+        if not candidates:
+            return []
+
+        ox, oy = origin
+        img_w, img_h = image.size
+        ocr_items: list[tuple[float, str, tuple[int, int, int, int], str]] = []
+
+        for score, cls_name, (x1, y1, x2, y2) in candidates:
             ocr_x1, ocr_y1 = max(0, x1 - 4), max(0, y1 - 4)
             ocr_x2, ocr_y2 = min(img_w, x2 + 4), min(img_h, y2 + 4)
             crop = image.crop((ocr_x1, ocr_y1, ocr_x2, ocr_y2))
@@ -390,4 +577,67 @@ class BubblePipeline:
                 )
             )
 
-        return _sort_manga_rtl(bubbles)
+        return sort_bubbles_with_panels(bubbles, panels or [], origin=origin)
+
+    def prepare_spread_pages(
+        self,
+        image: Image.Image,
+        confidence: float = 0.30,
+        split_spread: bool = True,
+    ) -> tuple[
+        np.ndarray,
+        list[tuple[int, int, int, int]],
+        list[tuple[list[tuple[float, str, tuple[int, int, int, int]]], list[tuple[int, int, int, int]]]],
+    ]:
+        """Detect text boxes, split 2-page RTL spreads at the center gutter, and detect panels per page."""
+        img_np = np.asarray(image)
+        img_w = image.size[0]
+        bubble_containers, kept_candidates = self._detect_raw_boxes(image, confidence=confidence)
+        if not kept_candidates:
+            return img_np, bubble_containers, []
+
+        cand_boxes = [c[2] for c in kept_candidates]
+        split_x = detect_spread_split(img_np, cand_boxes) if split_spread else None
+        if split_x is not None:
+            right_cands = [c for c in kept_candidates if ((c[2][0] + c[2][2]) * 0.5) >= split_x]
+            left_cands = [c for c in kept_candidates if ((c[2][0] + c[2][2]) * 0.5) < split_x]
+            if right_cands and left_cands:
+                right_panels = detect_panels(img_np, x_bounds=(split_x, img_w))
+                left_panels = detect_panels(img_np, x_bounds=(0, split_x))
+                return img_np, bubble_containers, [
+                    (right_cands, right_panels),
+                    (left_cands, left_panels),
+                ]
+
+        panels = detect_panels(img_np)
+        return img_np, bubble_containers, [(kept_candidates, panels)]
+
+    def detect_and_ocr(
+        self,
+        image: Image.Image,
+        origin: tuple[int, int],
+        confidence: float = 0.30,
+        split_spread: bool = True,
+        on_page_ready=None,
+    ) -> list[DetectedBubble]:
+        """Detect speech-bubble text blocks and free-standing text, then run manga-ocr."""
+        img_np, bubble_containers, pages = self.prepare_spread_pages(
+            image, confidence=confidence, split_spread=split_spread
+        )
+        bubbles: list[DetectedBubble] = []
+        total_pages = len(pages)
+        for page_idx, (cands, panels) in enumerate(pages):
+            page_bubbles = self.ocr_candidates(
+                image,
+                img_np,
+                origin,
+                bubble_containers,
+                cands,
+                panels=panels,
+            )
+            bubbles.extend(page_bubbles)
+            if on_page_ready is not None:
+                on_page_ready(page_idx, total_pages, page_bubbles)
+        for idx, b in enumerate(bubbles):
+            b.index = idx
+        return bubbles

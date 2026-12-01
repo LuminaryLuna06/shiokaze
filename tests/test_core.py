@@ -25,6 +25,9 @@ from shiokaze.pipeline import (
     DetectedBubble,
     _sample_bubble_colors,
     _sort_manga_rtl,
+    detect_panels,
+    detect_spread_split,
+    sort_bubbles_with_panels,
 )
 from shiokaze.translator import _CACHE, TranslationCache, _parse_json_translations, translate_bubbles
 
@@ -127,6 +130,175 @@ class TestTranslator(unittest.TestCase):
             self.assertEqual(len(captured_payloads), 2)
             self.assertIn("Akira is male (he/him).", captured_payloads[1]["system"])
 
+    def test_thinking_and_temperature_payloads_for_claude_and_gemini(self) -> None:
+        captured_calls = []
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.status_code = 200
+                self.text = ""
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, json=None, headers=None):
+                captured_calls.append((url, json))
+                if "anthropic" in url:
+                    return FakeResp(
+                        {"content": [{"type": "text", "text": '{"translations":[{"id":0,"en":"Done"}]}'}]}
+                    )
+                return FakeResp(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "Reasoning draft {not json"},
+                                        {"text": '{"translations":[{"id":0,"en":"Done"}]}'},
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                )
+
+        _CACHE._store.clear()
+        with patch("shiokaze.translator.httpx.Client", FakeClient):
+            # 1. Claude Sonnet 5.5 with Thinking ON uses adaptive + output_config.effort and omits temperature
+            s1 = Settings(
+                provider="claude",
+                anthropic_api_key="sk-ant-test",
+                claude_model="claude-sonnet-5-5",
+                thinking_enabled=True,
+                thinking_effort="medium",
+                temperature_enabled=True,
+                temperature=0.35,
+            )
+            translate_bubbles(["テスト"], s1)
+            body1 = captured_calls[-1][1]
+            self.assertEqual(body1["thinking"], {"type": "adaptive"})
+            self.assertEqual(body1["output_config"], {"effort": "medium"})
+            self.assertEqual(body1["max_tokens"], 4096)
+            self.assertNotIn("temperature", body1)
+
+            # 2. Claude Haiku 4.5 caps "max" effort safely to "high"
+            s2 = Settings(
+                provider="claude",
+                anthropic_api_key="sk-ant-test",
+                claude_model="claude-haiku-4-5",
+                thinking_enabled=True,
+                thinking_effort="max",
+            )
+            translate_bubbles(["テスト"], s2)
+            self.assertEqual(captured_calls[-1][1]["output_config"], {"effort": "high"})
+
+            # 3. Claude with Thinking OFF and Temperature ON sends temperature
+            s3 = Settings(
+                provider="claude",
+                anthropic_api_key="sk-ant-test",
+                claude_model="claude-sonnet-4-6",
+                thinking_enabled=False,
+                temperature_enabled=True,
+                temperature=0.35,
+            )
+            translate_bubbles(["テスト"], s3)
+            body3 = captured_calls[-1][1]
+            self.assertNotIn("thinking", body3)
+            self.assertNotIn("output_config", body3)
+            self.assertEqual(body3["temperature"], 0.35)
+
+            # 4. Gemini 3 Flash uses thinkingLevel="high" and strips thought parts
+            s4 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-3-flash-preview",
+                thinking_enabled=True,
+                thinking_effort="high",
+                temperature_enabled=True,
+                temperature=0.4,
+            )
+            out4 = translate_bubbles(["テスト"], s4)
+            self.assertEqual(out4, ["Done"])
+            cfg4 = captured_calls[-1][1]["generationConfig"]
+            self.assertEqual(cfg4["thinkingConfig"], {"thinkingLevel": "high"})
+            self.assertNotIn("temperature", cfg4)
+
+            # 5. Gemini 3 Flash with Thinking OFF uses thinkingLevel="minimal" + temperature
+            s5 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-3-flash-preview",
+                thinking_enabled=False,
+                temperature_enabled=True,
+                temperature=1.2,
+            )
+            translate_bubbles(["テスト"], s5)
+            cfg5 = captured_calls[-1][1]["generationConfig"]
+            self.assertEqual(cfg5["thinkingConfig"], {"thinkingLevel": "minimal"})
+            self.assertEqual(cfg5["temperature"], 1.2)
+
+            # 6. Gemini 2.5 Flash maps effort to thinkingBudget when ON, 0 when OFF
+            s6 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-2.5-flash",
+                thinking_enabled=True,
+                thinking_effort="medium",
+            )
+            translate_bubbles(["テスト"], s6)
+            self.assertEqual(
+                captured_calls[-1][1]["generationConfig"]["thinkingConfig"],
+                {"thinkingBudget": 4096},
+            )
+
+            s7 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-2.5-flash",
+                thinking_enabled=False,
+                temperature_enabled=True,
+                temperature=0.4,
+            )
+            translate_bubbles(["テスト"], s7)
+            cfg7 = captured_calls[-1][1]["generationConfig"]
+            self.assertEqual(cfg7["thinkingConfig"], {"thinkingBudget": 0})
+            self.assertEqual(cfg7["temperature"], 0.4)
+
+            # 7. Gemini 2.5 Pro with Thinking OFF omits thinkingBudget=0; Gemini 2.0 omits thinkingConfig
+            s8 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-2.5-pro",
+                thinking_enabled=False,
+                temperature_enabled=True,
+                temperature=0.25,
+            )
+            translate_bubbles(["テスト"], s8)
+            cfg8 = captured_calls[-1][1]["generationConfig"]
+            self.assertNotIn("thinkingConfig", cfg8)
+            self.assertEqual(cfg8["temperature"], 0.25)
+
+            s9 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-2.0-flash",
+                thinking_enabled=True,
+                thinking_effort="high",
+            )
+            translate_bubbles(["テスト"], s9)
+            self.assertNotIn("thinkingConfig", captured_calls[-1][1]["generationConfig"])
+
 
 class TestSettingsAndWindow(unittest.TestCase):
     def test_settings_round_trip_context_and_always_on_top(self) -> None:
@@ -154,7 +326,7 @@ class TestSettingsAndWindow(unittest.TestCase):
             ), patch("shiokaze.app.QSystemTrayIcon.show"):
                 win = ShiokazeWindow()
                 try:
-                    self.assertIn("#f4f9ff", win.styleSheet())
+                    self.assertIn("#f7fafd", win.styleSheet())
                     self.assertTrue(bool(win.windowFlags() & Qt.WindowStaysOnTopHint))
                     self.assertTrue(win.always_on_top_check.isChecked())
 
@@ -170,6 +342,53 @@ class TestSettingsAndWindow(unittest.TestCase):
                     win.hover_hide_check.setChecked(False)
                     self.assertFalse(win.overlay.hide_on_hover)
                     self.assertFalse(Settings.load().hide_bubble_on_hover)
+
+                    # Compact toggle collapses setup container and key toggle reveals password
+                    win.setup_toggle_btn.setChecked(True)
+                    self.assertTrue(win.setup_container.isHidden())
+                    win.setup_toggle_btn.setChecked(False)
+                    self.assertFalse(win.setup_container.isHidden())
+
+                    win.toggle_key_btn.setChecked(True)
+                    self.assertEqual(win.api_key_input.echoMode(), win.api_key_input.EchoMode.Normal)
+                    win.toggle_key_btn.setChecked(False)
+                    self.assertEqual(win.api_key_input.echoMode(), win.api_key_input.EchoMode.Password)
+
+                    # Thinking OFF enables Temperature; Thinking ON forces Temperature OFF & disabled
+                    self.assertFalse(win.thinking_check.isChecked())
+                    self.assertFalse(win.thinking_effort_combo.isEnabled())
+                    self.assertTrue(win.temperature_check.isEnabled())
+                    self.assertFalse(win.temperature_spin.isEnabled())
+                    self.assertEqual(win.temperature_spin.maximum(), 1.0)
+
+                    win.temperature_check.setChecked(True)
+                    win.temperature_spin.setValue(0.45)
+                    self.assertTrue(win.temperature_spin.isEnabled())
+                    saved = Settings.load()
+                    self.assertTrue(saved.temperature_enabled)
+                    self.assertEqual(saved.temperature, 0.45)
+
+                    win.thinking_check.setChecked(True)
+                    high_idx = win.thinking_effort_combo.findData("high")
+                    win.thinking_effort_combo.setCurrentIndex(high_idx)
+                    self.assertTrue(win.thinking_effort_combo.isEnabled())
+                    self.assertFalse(win.temperature_check.isChecked())
+                    self.assertFalse(win.temperature_check.isEnabled())
+                    self.assertFalse(win.temperature_spin.isEnabled())
+                    saved2 = Settings.load()
+                    self.assertTrue(saved2.thinking_enabled)
+                    self.assertEqual(saved2.thinking_effort, "high")
+                    self.assertFalse(saved2.temperature_enabled)
+
+                    win.thinking_check.setChecked(False)
+                    self.assertTrue(win.temperature_check.isEnabled())
+                    gemini_idx = win.provider_combo.findData("gemini")
+                    win.provider_combo.setCurrentIndex(gemini_idx)
+                    self.assertEqual(win.temperature_spin.maximum(), 2.0)
+
+                    self.assertTrue(win.split_spread_check.isChecked())
+                    win.split_spread_check.setChecked(False)
+                    self.assertFalse(Settings.load().split_two_page_spread)
                 finally:
                     win.close()
 
@@ -229,6 +448,12 @@ class TestSettingsAndWindow(unittest.TestCase):
             self.assertIsNotNone(ns_win)
             self.assertFalse(bool(ns_win.hidesOnDeactivate()))
             self.assertFalse(bool(ns_win.canHide()))
+            self.assertFalse(bool(ns_win.hasShadow()))
+
+            overlay.set_items([BubbleOverlayItem(10, 10, 80, 40, (255, 255, 255), (0, 0, 0), "Hi")])
+            self.assertTrue(overlay.isVisible())
+            overlay.clear_items()
+            self.assertFalse(overlay.isVisible())
         finally:
             overlay.close()
 
@@ -307,8 +532,114 @@ class TestPageCache(unittest.TestCase):
                 finally:
                     win.close()
 
+    def test_live_tick_clears_overlay_immediately_on_page_change(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    img1 = Image.new("RGB", (600, 400), (245, 245, 245))
+                    img2 = img1.copy()
+                    # ~5% pixel change (0.03 < diff <= 0.09) should still clear stale bubbles immediately
+                    draw = ImageDraw.Draw(img2)
+                    draw.rectangle([20, 20, 140, 120], fill=(20, 20, 20))
+
+                    from shiokaze.macos_window import downsample_gray
+
+                    win._live_active = True
+                    win._last_gray = downsample_gray(img1)
+                    win.overlay.set_items(
+                        [BubbleOverlayItem(50, 50, 100, 80, (255, 255, 255), (0, 0, 0), "Old")]
+                    )
+                    self.assertTrue(win.overlay.isVisible())
+
+                    with patch("shiokaze.app.capture_screen", return_value=(img2, (0, 0))):
+                        win._on_live_tick()
+
+                    self.assertEqual(win.overlay.items, [])
+                    self.assertFalse(win.overlay.isVisible())
+                    self.assertTrue(win._pending_settle)
+                finally:
+                    win.close()
+
+    def test_two_page_spread_streams_page1_then_page2(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    img = Image.new("RGB", (1200, 800), (245, 245, 245))
+                    b_right = DetectedBubble(0, 800, 100, 120, 80, 0.95, "右ページ", (255, 255, 255), (0, 0, 0))
+                    b_left = DetectedBubble(1, 200, 100, 120, 80, 0.95, "左ページ", (255, 255, 255), (0, 0, 0))
+
+                    def fake_detect(_img, _origin, confidence=0.3, split_spread=True, on_page_ready=None):
+                        if on_page_ready is not None:
+                            on_page_ready(0, 2, [b_right])
+                            on_page_ready(1, 2, [b_left])
+                        return [b_right, b_left]
+
+                    emitted = []
+                    win.bubbles_ready.connect(lambda items, msg: emitted.append((items, msg)))
+
+                    def fake_translate(jp_list, _settings):
+                        return ["Right page!" if t == "右ページ" else "Left page!" for t in jp_list]
+
+                    with patch("shiokaze.app.capture_screen", return_value=(img, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", side_effect=fake_detect
+                    ), patch("shiokaze.app.translate_bubbles", side_effect=fake_translate) as mock_tr:
+                        win._run_capture_and_translate()
+                        _app.processEvents()
+
+                    self.assertEqual(mock_tr.call_count, 2)
+                    self.assertEqual(len(emitted), 2)
+                    self.assertEqual([i.text for i in emitted[0][0]], ["Right page!"])
+                    self.assertIn("Page 1/2 ready", emitted[0][1])
+                    self.assertEqual([i.text for i in emitted[1][0]], ["Right page!", "Left page!"])
+                    self.assertIn("2 pages", emitted[1][1])
+                finally:
+                    win.close()
+
 
 class TestPipelineHelpers(unittest.TestCase):
+    def test_detect_panels_and_spread_split(self) -> None:
+        img = Image.new("RGB", (1200, 800), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        # Right page: two stacked panels; Left page: one large panel; clean center gutter at x=600
+        draw.rectangle([640, 40, 1150, 380], outline=(15, 15, 15), width=4)
+        draw.rectangle([640, 410, 1150, 760], outline=(15, 15, 15), width=4)
+        draw.rectangle([50, 40, 560, 760], outline=(15, 15, 15), width=4)
+        img_np = np.asarray(img)
+
+        boxes = [(850, 80, 950, 180), (850, 460, 950, 560), (200, 120, 320, 240)]
+        split_x = detect_spread_split(img_np, boxes)
+        self.assertIsNotNone(split_x)
+        self.assertTrue(560 <= split_x <= 640, split_x)
+
+        # Single portrait image must not split
+        portrait = np.full((900, 600, 3), 255, dtype=np.uint8)
+        self.assertIsNone(detect_spread_split(portrait, [(100, 100, 200, 200), (350, 200, 450, 300), (200, 500, 300, 600)]))
+
+        right_panels = detect_panels(img_np, x_bounds=(split_x, 1200))
+        self.assertGreaterEqual(len(right_panels), 2)
+        self.assertLess(right_panels[0][1], right_panels[1][1])
+
+        # Panel-aware sorting keeps panel 1 bubbles before panel 2 even if panel 2 bubble is higher
+        b_p1 = DetectedBubble(0, 850, 260, 80, 60, 0.9, "一", (255, 255, 255), (0, 0, 0))
+        b_p2 = DetectedBubble(1, 200, 90, 80, 60, 0.9, "二", (255, 255, 255), (0, 0, 0))
+        ordered = sort_bubbles_with_panels([b_p2, b_p1], [(640, 40, 1150, 760), (50, 40, 560, 760)])
+        self.assertEqual([b.jp_text for b in ordered], ["一", "二"])
     def test_color_sampling(self) -> None:
         white_bubble = np.full((100, 100, 3), 255, dtype=np.uint8)
         white_bubble[40:60, 40:60] = 0
