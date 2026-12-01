@@ -8,11 +8,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-ProviderName = Literal["claude", "gemini"]
+ProviderName = Literal["claude", "gemini", "llamacpp"]
 
 APP_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Shiokaze"
 SETTINGS_PATH = APP_SUPPORT_DIR / "settings.json"
 DEFAULT_MODELS_DIR = APP_SUPPORT_DIR / "models"
+DEFAULT_LLAMACPP_BASE_URL = "https://conv.shore-keeper.com"
 
 _ASSETS_FONTS_DIR = Path(__file__).resolve().parents[2] / "assets" / "fonts"
 
@@ -24,8 +25,11 @@ class Settings:
     provider: ProviderName = "claude"
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    llamacpp_api_key: str = ""
+    llamacpp_base_url: str = DEFAULT_LLAMACPP_BASE_URL
     claude_model: str = "claude-sonnet-4-6"
     gemini_model: str = "gemini-2.5-flash"
+    llamacpp_model: str = ""
     thinking_enabled: bool = False
     thinking_effort: str = "medium"
     temperature_enabled: bool = False
@@ -64,6 +68,10 @@ class Settings:
             settings.gemini_api_key = os.environ.get(
                 "GEMINI_API_KEY"
             ) or os.environ.get("GOOGLE_API_KEY", "")
+        if not settings.llamacpp_api_key:
+            settings.llamacpp_api_key = os.environ.get("LLAMACPP_API_KEY", "")
+        if not settings.llamacpp_base_url:
+            settings.llamacpp_base_url = DEFAULT_LLAMACPP_BASE_URL
         return settings
 
     def save(self) -> None:

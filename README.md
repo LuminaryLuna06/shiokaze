@@ -1,6 +1,6 @@
 # Shiokaze (潮風)
 
-Live macOS Japanese-to-English manga speech-bubble translator (`v0.4.0`).
+Live macOS Japanese-to-English manga speech-bubble translator (`v0.4.1`).
 
 **Shiokaze** captures your screen or selected reading region, detects speech-bubble text blocks and free-standing text locally using **RT-DETR-v2** (`ogkalu/comic-text-and-bubble-detector`) + **`manga-ocr`** on Apple **MPS**, translates dialogue in context with **Claude** or **Gemini**, and paints opaque, auto-fitted English translations directly over the original text via a transparent, click-through macOS overlay.
 

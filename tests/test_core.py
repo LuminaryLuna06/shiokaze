@@ -34,6 +34,7 @@ from shiokaze.translator import (
     TranslationCache,
     _IncrementalJsonMapParser,
     _parse_json_translations,
+    normalize_llamacpp_base_url,
     translate_bubbles,
 )
 
@@ -499,6 +500,101 @@ class TestTranslator(unittest.TestCase):
             self.assertEqual(res_uncancelled, ["Yo!", "Go!"])
             self.assertEqual(len(stream_requests), 4)
 
+    def test_llamacpp_payload_and_sse_streaming(self) -> None:
+        self.assertEqual(
+            normalize_llamacpp_base_url("https://conv.shore-keeper.com/v1/chat/completions"),
+            "https://conv.shore-keeper.com",
+        )
+        _CACHE._store.clear()
+        calls = []
+
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self.status_code = 200
+                self.text = ""
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class FakeStreamResp:
+            status_code = 200
+            text = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_lines(self):
+                return iter(
+                    [
+                        'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}',
+                        'data: {"choices":[{"delta":{"content":"{\\"0\\": \\"Sure!\\","}}]}',
+                        'data: {"choices":[{"delta":{"content":" \\"1\\": \\"Go!\\"}"}}]}',
+                        "data: [DONE]",
+                    ]
+                )
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, headers=None):
+                calls.append(("GET", url, headers))
+                return FakeResp({"data": [{"id": "gemma4-12b.gguf"}]})
+
+            def post(self, url, json=None, headers=None):
+                calls.append(("POST", url, json, headers))
+                return FakeResp({"choices": [{"message": {"content": '{"0": "Hi!", "1": "Run!"}'}}]})
+
+            def stream(self, method, url, json=None, headers=None):
+                calls.append(("STREAM", url, json, headers))
+                return FakeStreamResp()
+
+        s_local = Settings(
+            provider="llamacpp",
+            llamacpp_base_url="https://conv.shore-keeper.com/",
+            llamacpp_model="",
+            thinking_enabled=False,
+            temperature_enabled=True,
+            temperature=0.25,
+        )
+        with patch("shiokaze.translator.httpx.Client", FakeClient):
+            out = translate_bubbles(["やあ", "走れ"], s_local)
+            self.assertEqual(out, ["Hi!", "Run!"])
+            self.assertEqual(calls[0][1], "https://conv.shore-keeper.com/v1/models")
+            self.assertEqual(calls[1][1], "https://conv.shore-keeper.com/v1/chat/completions")
+            self.assertEqual(calls[1][2]["model"], "gemma4-12b.gguf")
+            self.assertEqual(calls[1][2]["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertEqual(calls[1][2]["temperature"], 0.25)
+
+            seen_stream: list[tuple[int, str]] = []
+            s_stream = Settings(
+                provider="llamacpp",
+                llamacpp_base_url="https://conv.shore-keeper.com",
+                llamacpp_model="gemma4-12b.gguf",
+                llamacpp_api_key="tok-123",
+                thinking_enabled=True,
+            )
+            out_s = translate_bubbles(
+                ["いいよ", "行こう"],
+                s_stream,
+                on_bubble=lambda i, t: seen_stream.append((i, t)),
+            )
+            self.assertEqual(out_s, ["Sure!", "Go!"])
+            self.assertEqual(seen_stream, [(0, "Sure!"), (1, "Go!")])
+            self.assertTrue(calls[2][2]["stream"])
+            self.assertEqual(calls[2][2]["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertEqual(calls[2][3]["authorization"], "Bearer tok-123")
+
 
 class TestSettingsAndWindow(unittest.TestCase):
     def test_settings_round_trip_context_and_always_on_top(self) -> None:
@@ -596,6 +692,20 @@ class TestSettingsAndWindow(unittest.TestCase):
                     self.assertTrue(win.split_spread_check.isChecked())
                     win.split_spread_check.setChecked(False)
                     self.assertFalse(Settings.load().split_two_page_spread)
+
+                    # Switching to llama.cpp reveals server URL field and persists endpoint
+                    self.assertTrue(win.server_url_container.isHidden())
+                    llama_idx = win.provider_combo.findData("llamacpp")
+                    with patch.object(ShiokazeWindow, "_fetch_llamacpp_models_async"):
+                        win.provider_combo.setCurrentIndex(llama_idx)
+                    self.assertFalse(win.server_url_container.isHidden())
+                    win.server_url_input.setText("https://conv.shore-keeper.com/")
+                    win.model_combo.setCurrentText("gemma4-local")
+                    win._save_settings_from_ui()
+                    saved_llama = Settings.load()
+                    self.assertEqual(saved_llama.provider, "llamacpp")
+                    self.assertEqual(saved_llama.llamacpp_base_url, "https://conv.shore-keeper.com/")
+                    self.assertEqual(saved_llama.llamacpp_model, "gemma4-local")
                 finally:
                     win.close()
 

@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .config import Settings
+from .config import DEFAULT_LLAMACPP_BASE_URL, Settings
 from .hotkeys import GlobalHotkeys
 from .macos_window import (
     capture_screen,
@@ -52,7 +52,12 @@ from .overlay import BubbleOverlay, BubbleOverlayItem, load_preferred_font_famil
 from .page_cache import PageCache
 from .pipeline import BubblePipeline
 from .region_picker import RegionPicker
-from .translator import supports_temperature, translate_bubbles
+from .translator import (
+    fetch_llamacpp_models,
+    normalize_llamacpp_base_url,
+    supports_temperature,
+    translate_bubbles,
+)
 
 CLAUDE_MODELS = [
     "claude-sonnet-4-6",
@@ -122,6 +127,7 @@ class ShiokazeWindow(QWidget):
     status_updated = Signal(str)
     bubbles_ready = Signal(list, str)
     busy_changed = Signal(bool)
+    llamacpp_models_ready = Signal(list)
 
     def __init__(self) -> None:
         super().__init__()
@@ -166,6 +172,7 @@ class ShiokazeWindow(QWidget):
         self.status_updated.connect(self._set_status)
         self.bubbles_ready.connect(self._apply_bubbles)
         self.busy_changed.connect(self._set_busy_ui)
+        self.llamacpp_models_ready.connect(self._on_llamacpp_models_ready)
 
         self._build_ui()
         self._build_tray()
@@ -555,6 +562,7 @@ class ShiokazeWindow(QWidget):
         self.provider_combo = _ChevronComboBox()
         self.provider_combo.addItem("Claude (Anthropic)", "claude")
         self.provider_combo.addItem("Gemini (Google)", "gemini")
+        self.provider_combo.addItem("llama.cpp (Local)", "llamacpp")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
 
         self.model_combo = _ChevronComboBox()
@@ -566,9 +574,28 @@ class ShiokazeWindow(QWidget):
         grid.setColumnStretch(0, 2)
         grid.setColumnStretch(1, 3)
 
-        lbl_key = QLabel("API key")
-        lbl_key.setObjectName("fieldLabel")
-        grid.addWidget(lbl_key, 2, 0, 1, 2)
+        self.server_url_label = QLabel("Server URL")
+        self.server_url_label.setObjectName("fieldLabel")
+        grid.addWidget(self.server_url_label, 2, 0, 1, 2)
+
+        self.server_url_container = QWidget()
+        url_row = QHBoxLayout(self.server_url_container)
+        url_row.setContentsMargins(0, 0, 0, 0)
+        url_row.setSpacing(6)
+        self.server_url_input = QLineEdit()
+        self.server_url_input.setPlaceholderText(DEFAULT_LLAMACPP_BASE_URL)
+        self.server_url_input.editingFinished.connect(self._on_server_url_changed)
+        self.fetch_models_btn = QPushButton("Fetch")
+        self.fetch_models_btn.setObjectName("ghostBtn")
+        self.fetch_models_btn.setToolTip("Fetch loaded models from /v1/models")
+        self.fetch_models_btn.clicked.connect(self._fetch_llamacpp_models_async)
+        url_row.addWidget(self.server_url_input, 1)
+        url_row.addWidget(self.fetch_models_btn)
+        grid.addWidget(self.server_url_container, 3, 0, 1, 2)
+
+        self.lbl_key = QLabel("API key")
+        self.lbl_key.setObjectName("fieldLabel")
+        grid.addWidget(self.lbl_key, 4, 0, 1, 2)
 
         key_row = QHBoxLayout()
         key_row.setSpacing(6)
@@ -583,7 +610,7 @@ class ShiokazeWindow(QWidget):
         self.toggle_key_btn.toggled.connect(self._on_toggle_key_visibility)
         key_row.addWidget(self.api_key_input, 1)
         key_row.addWidget(self.toggle_key_btn)
-        grid.addLayout(key_row, 3, 0, 1, 2)
+        grid.addLayout(key_row, 5, 0, 1, 2)
 
         params_row = QHBoxLayout()
         params_row.setSpacing(16)
@@ -621,7 +648,7 @@ class ShiokazeWindow(QWidget):
         params_row.addLayout(think_box)
         params_row.addStretch(1)
         params_row.addLayout(temp_box)
-        grid.addLayout(params_row, 4, 0, 1, 2)
+        grid.addLayout(params_row, 6, 0, 1, 2)
 
         eng_layout.addLayout(grid)
 
@@ -773,6 +800,10 @@ class ShiokazeWindow(QWidget):
         )
         self.temperature_check.blockSignals(False)
 
+        self.server_url_input.blockSignals(True)
+        self.server_url_input.setText(self.settings.llamacpp_base_url)
+        self.server_url_input.blockSignals(False)
+
         self._refresh_provider_fields()
         temp_max = 1.0 if self.settings.provider == "claude" else 2.0
         self.temperature_spin.blockSignals(True)
@@ -785,21 +816,40 @@ class ShiokazeWindow(QWidget):
 
     def _refresh_provider_fields(self) -> None:
         provider = self.provider_combo.currentData()
+        is_llamacpp = provider == "llamacpp"
+        self.server_url_label.setVisible(is_llamacpp)
+        self.server_url_container.setVisible(is_llamacpp)
+
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         if provider == "claude":
             self.model_combo.addItems(CLAUDE_MODELS)
             self.model_combo.setCurrentText(self.settings.claude_model)
+            self.lbl_key.setText("API key")
+            self.api_key_input.setPlaceholderText("Paste Anthropic or Gemini API key...")
             self.api_key_input.setText(self.settings.anthropic_api_key)
             self.temperature_spin.setRange(0.0, 1.0)
             self.temperature_spin.setToolTip("Sampling temperature 0.00 – 1.00 (scroll or arrow keys)")
-        else:
+        elif provider == "gemini":
             self.model_combo.addItems(GEMINI_MODELS)
             self.model_combo.setCurrentText(self.settings.gemini_model)
+            self.lbl_key.setText("API key")
+            self.api_key_input.setPlaceholderText("Paste Anthropic or Gemini API key...")
             self.api_key_input.setText(self.settings.gemini_api_key)
             self.temperature_spin.setRange(0.0, 2.0)
             self.temperature_spin.setToolTip("Sampling temperature 0.00 – 2.00 (scroll or arrow keys)")
+        else:
+            self.model_combo.addItem("auto")
+            if self.settings.llamacpp_model:
+                self.model_combo.addItem(self.settings.llamacpp_model)
+            self.model_combo.setCurrentText(self.settings.llamacpp_model or "auto")
+            self.lbl_key.setText("Bearer token (optional)")
+            self.api_key_input.setPlaceholderText("Optional Bearer token (leave blank if none)")
+            self.api_key_input.setText(self.settings.llamacpp_api_key)
+            self.temperature_spin.setRange(0.0, 2.0)
+            self.temperature_spin.setToolTip("Sampling temperature 0.00 – 2.00 (scroll or arrow keys)")
         self.model_combo.blockSignals(False)
+        self.adjustSize()
 
     def _sync_param_controls(self) -> None:
         thinking_on = self.thinking_check.isChecked()
@@ -846,6 +896,37 @@ class ShiokazeWindow(QWidget):
         self._refresh_provider_fields()
         self._sync_param_controls()
         self.settings.save()
+        if self.settings.provider == "llamacpp" and not self.settings.llamacpp_model:
+            self._fetch_llamacpp_models_async()
+
+    def _on_server_url_changed(self) -> None:
+        self._save_settings_from_ui()
+
+    def _fetch_llamacpp_models_async(self) -> None:
+        base_url = self.server_url_input.text().strip() or DEFAULT_LLAMACPP_BASE_URL
+        api_key = self.api_key_input.text().strip()
+        threading.Thread(
+            target=lambda: self.llamacpp_models_ready.emit(
+                fetch_llamacpp_models(base_url, api_key)
+            ),
+            daemon=True,
+        ).start()
+
+    def _on_llamacpp_models_ready(self, models: list[str]) -> None:
+        if self.provider_combo.currentData() != "llamacpp" or not models:
+            return
+        current = self.model_combo.currentText().strip()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(models)
+        self.model_combo.addItem("auto")
+        if current and current != "auto":
+            self.model_combo.setCurrentText(current)
+        else:
+            self.model_combo.setCurrentText(models[0])
+            self.settings.llamacpp_model = models[0]
+            self.settings.save()
+        self.model_combo.blockSignals(False)
 
     def _save_settings_from_ui(self) -> None:
         if self._context_save_timer.isActive():
@@ -854,6 +935,9 @@ class ShiokazeWindow(QWidget):
         self.settings.provider = provider
         model_text = self.model_combo.currentText().strip()
         key_text = self.api_key_input.text().strip()
+        url_text = self.server_url_input.text().strip()
+        if url_text:
+            self.settings.llamacpp_base_url = url_text
         self.settings.translation_context = self.context_input.toPlainText().strip()
         self.settings.thinking_enabled = self.thinking_check.isChecked()
         self.settings.thinking_effort = str(self.thinking_effort_combo.currentData() or "medium")
@@ -865,10 +949,13 @@ class ShiokazeWindow(QWidget):
             if model_text:
                 self.settings.claude_model = model_text
             self.settings.anthropic_api_key = key_text
-        else:
+        elif provider == "gemini":
             if model_text:
                 self.settings.gemini_model = model_text
             self.settings.gemini_api_key = key_text
+        else:
+            self.settings.llamacpp_model = "" if model_text.lower() == "auto" else model_text
+            self.settings.llamacpp_api_key = key_text
         self.settings.save()
 
     def _on_region_picked(self, region) -> None:
@@ -962,11 +1049,15 @@ class ShiokazeWindow(QWidget):
 
     def _cache_scope(self) -> tuple:
         provider = self.settings.provider
-        model = (
-            self.settings.claude_model
-            if provider == "claude"
-            else self.settings.gemini_model
-        )
+        if provider == "claude":
+            model = self.settings.claude_model
+            endpoint = ""
+        elif provider == "gemini":
+            model = self.settings.gemini_model
+            endpoint = ""
+        else:
+            model = self.settings.llamacpp_model
+            endpoint = normalize_llamacpp_base_url(self.settings.llamacpp_base_url)
         region = tuple(self.settings.region) if self.settings.region else None
         thinking_on = bool(self.settings.thinking_enabled)
         thinking_effort = self.settings.thinking_effort if thinking_on else "off"
@@ -982,6 +1073,7 @@ class ShiokazeWindow(QWidget):
         return (
             region,
             provider,
+            endpoint,
             model,
             self.settings.translation_context.strip(),
             thinking_on,
@@ -1115,7 +1207,11 @@ class ShiokazeWindow(QWidget):
             else:
                 self.status_updated.emit("Detecting pages & speech bubbles...")
 
-            provider_label = "Claude" if self.settings.provider == "claude" else "Gemini"
+            provider_label = {
+                "claude": "Claude",
+                "gemini": "Gemini",
+                "llamacpp": "llama.cpp",
+            }.get(self.settings.provider, self.settings.provider)
             settings_snapshot = replace(self.settings)
             page_jobs: list[tuple[int, int, list, Future]] = []
             items_lock = threading.Lock()

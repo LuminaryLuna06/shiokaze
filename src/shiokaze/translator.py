@@ -395,6 +395,55 @@ def _extract_gemini_sse_delta(event: dict) -> str:
     )
 
 
+def _extract_llamacpp_sse_delta(event: dict) -> str:
+    choices = event.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    delta = choices[0].get("delta")
+    if isinstance(delta, dict):
+        return str(delta.get("content") or "")
+    return ""
+
+
+def normalize_llamacpp_base_url(base_url: str) -> str:
+    """Normalize a user-provided llama.cpp server URL to its root origin/path."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/v1/models", "/v1"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    return cleaned.rstrip("/")
+
+
+def fetch_llamacpp_models(base_url: str, api_key: str = "") -> list[str]:
+    """Query an OpenAI-compatible llama.cpp `/v1/models` endpoint and return model IDs."""
+    root = normalize_llamacpp_base_url(base_url)
+    if not root:
+        return []
+    headers: dict[str, str] = {}
+    if api_key.strip():
+        headers["authorization"] = f"Bearer {api_key.strip()}"
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(f"{root}/v1/models", headers=headers)
+        if resp.status_code >= 400:
+            return []
+        data = resp.json()
+        models: list[str] = []
+        for entry in data.get("data", []):
+            mid = str(entry.get("id", "")).strip()
+            if mid and mid not in models:
+                models.append(mid)
+        if not models:
+            for entry in data.get("models", []):
+                mid = str(entry.get("model") or entry.get("name") or "").strip()
+                if mid and mid not in models:
+                    models.append(mid)
+        return models
+    except Exception:
+        return []
+
+
 def _translate_claude(
     jp_texts: list[str],
     api_key: str,
@@ -536,18 +585,91 @@ def _translate_gemini(
     return _parse_json_translations(raw_text, len(jp_texts)), False
 
 
+def _translate_llamacpp(
+    jp_texts: list[str],
+    base_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    thinking_enabled: bool = False,
+    temperature: float | None = None,
+    on_bubble: Callable[[int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[list[str], bool]:
+    root = normalize_llamacpp_base_url(base_url)
+    if not root:
+        raise TranslationError(
+            "llama.cpp server URL is missing. Set it in Shiokaze settings."
+        )
+
+    model_id = (model or "").strip()
+    if not model_id or model_id.lower() == "auto":
+        discovered = fetch_llamacpp_models(root, api_key)
+        model_id = discovered[0] if discovered else "default"
+
+    body: dict = {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": _build_user_payload(jp_texts)},
+        ],
+        "max_tokens": 4096 if thinking_enabled else 2048,
+        "response_format": {"type": "json_object"},
+        # Disable Gemma/Qwen chat-template thinking unless explicitly enabled in UI
+        "chat_template_kwargs": {"enable_thinking": bool(thinking_enabled)},
+    }
+    if not thinking_enabled and temperature is not None:
+        body["temperature"] = round(max(0.0, min(2.0, float(temperature))), 2)
+
+    headers = {"content-type": "application/json"}
+    if api_key.strip():
+        headers["authorization"] = f"Bearer {api_key.strip()}"
+
+    url = f"{root}/v1/chat/completions"
+    if on_bubble is not None:
+        body["stream"] = True
+        return _stream_json_translation(
+            url,
+            body,
+            headers,
+            _extract_llamacpp_sse_delta,
+            len(jp_texts),
+            on_bubble,
+            should_cancel,
+            "llama.cpp",
+        )
+
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.post(url, json=body, headers=headers)
+
+    if resp.status_code >= 400:
+        raise TranslationError(f"llama.cpp API {resp.status_code}: {resp.text[:300]}")
+
+    data = resp.json()
+    choices = data.get("choices", [])
+    if not choices:
+        raise TranslationError("llama.cpp returned no choices.")
+    raw_text = str(choices[0].get("message", {}).get("content") or "")
+    return _parse_json_translations(raw_text, len(jp_texts)), False
+
+
 def translate_bubbles(
     jp_texts: list[str],
     settings: Settings,
     on_bubble: Callable[[int, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> list[str]:
-    """Translate ordered Japanese bubble transcripts to English using Claude or Gemini."""
+    """Translate ordered Japanese bubble transcripts to English using Claude, Gemini, or llama.cpp."""
     if not jp_texts:
         return []
 
     provider = settings.provider
-    model = settings.claude_model if provider == "claude" else settings.gemini_model
+    if provider == "claude":
+        model = settings.claude_model
+    elif provider == "gemini":
+        model = settings.gemini_model
+    else:
+        model = settings.llamacpp_model
     context = settings.translation_context.strip()
     thinking_enabled = bool(settings.thinking_enabled)
     thinking_effort = _normalize_effort(settings.thinking_effort) if thinking_enabled else "off"
@@ -561,8 +683,14 @@ def translate_bubbles(
         else None
     )
 
+    endpoint_scope = (
+        normalize_llamacpp_base_url(settings.llamacpp_base_url)
+        if provider == "llamacpp"
+        else ""
+    )
     cache_key = (
         provider,
+        endpoint_scope,
         model,
         context,
         thinking_enabled,
@@ -600,6 +728,18 @@ def translate_bubbles(
             system_prompt,
             thinking_enabled=thinking_enabled,
             thinking_effort=thinking_effort,
+            temperature=effective_temp,
+            on_bubble=on_bubble,
+            should_cancel=should_cancel,
+        )
+    elif provider == "llamacpp":
+        result, cancelled = _translate_llamacpp(
+            jp_texts,
+            settings.llamacpp_base_url,
+            settings.llamacpp_api_key,
+            model,
+            system_prompt,
+            thinking_enabled=thinking_enabled,
             temperature=effective_temp,
             on_bubble=on_bubble,
             should_cancel=should_cancel,
