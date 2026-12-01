@@ -88,6 +88,14 @@ def resolve_detector_model_id() -> str:
     return "ogkalu/comic-text-and-bubble-detector"
 
 
+def resolve_panel_detector_model_id() -> str:
+    """Return local path to Koharu YOLO26s comic layout model if cached, else HF repo ID."""
+    local = DEFAULT_MODELS_DIR / "comic-layout-yolo26s"
+    if local.is_dir() and (local / "config.json").is_file():
+        return str(local)
+    return "mayocream/comic-layout-yolo26s"
+
+
 def resolve_manga_ocr_path() -> str:
     """Return local path to manga-ocr weights if cached, else the Hugging Face repo ID."""
     local = DEFAULT_MODELS_DIR / "manga-ocr-base"

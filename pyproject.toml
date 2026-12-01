@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shiokaze"
-version = "0.4.1"
+version = "0.4.2"
 description = "Shiokaze — Live macOS Japanese-to-English manga speech-bubble translator using YOLO, manga-ocr, and Claude/Gemini."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -21,9 +21,11 @@ dependencies = [
     "pyobjc-core>=10; sys_platform == 'darwin'",
     "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+    "safetensors>=0.5",
     "torch",
     "torchvision",
     "transformers>=4.40",
+    "ultralytics>=8.4",
 ]
 
 [project.scripts]

@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 from PIL import Image
 
-from .config import resolve_detector_model_id, resolve_manga_ocr_path
+from .config import (
+    resolve_detector_model_id,
+    resolve_manga_ocr_path,
+    resolve_panel_detector_model_id,
+)
 
 # Require at least one Japanese character (Hiragana, Katakana, Kanji)
 _JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
@@ -235,31 +241,98 @@ def _extract_bubble_contour(
     return screen_poly, (rx1 + bx, ry1 + by, rx1 + bx + bw, ry1 + by + bh)
 
 
-def _sort_boxes_rtl(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
-    """Order `(x1, y1, x2, y2)` rectangles in Japanese right-to-left, top-to-bottom bands."""
-    if not boxes:
-        return []
-    sorted_y = sorted(boxes, key=lambda b: b[1])
-    rows: list[list[tuple[int, int, int, int]]] = []
-    for box in sorted_y:
-        bh = max(1, box[3] - box[1])
-        b_cy = (box[1] + box[3]) * 0.5
-        placed = False
-        for row in rows:
-            ref = row[0]
-            ref_h = max(1, ref[3] - ref[1])
-            ref_cy = (ref[1] + ref[3]) * 0.5
-            if abs(b_cy - ref_cy) <= max(ref_h, bh) * 0.55:
-                row.append(box)
-                placed = True
-                break
-        if not placed:
-            rows.append([box])
-    ordered: list[tuple[int, int, int, int]] = []
-    for row in rows:
-        row.sort(key=lambda b: -((b[0] + b[2]) * 0.5))
-        ordered.extend(row)
-    return ordered
+def _xy_cut_rtl(
+    items: list,
+    get_box,
+    cross_ratio: float,
+    min_cross_px: int,
+    fallback_fn,
+) -> list:
+    """Recursively partition 2D items in manga RTL order (horizontal bands first, then RTL columns)."""
+    if len(items) <= 1:
+        return list(items)
+
+    def _rec(sub: list) -> list:
+        if len(sub) <= 1:
+            return sub
+
+        boxes = [get_box(item) for item in sub]
+        ys = sorted({b[1] for b in boxes} | {b[3] for b in boxes})
+        best_y = None
+        best_y_gap = -10**9
+        for i in range(len(ys) - 1):
+            cut = (ys[i] + ys[i + 1]) // 2
+            above = [item for item, b in zip(sub, boxes) if (b[1] + b[3]) * 0.5 < cut]
+            below = [item for item, b in zip(sub, boxes) if (b[1] + b[3]) * 0.5 >= cut]
+            if not above or not below:
+                continue
+            cross = any(
+                min(b[3] - cut, cut - b[1]) > max(min_cross_px, (b[3] - b[1]) * cross_ratio)
+                for b in boxes
+                if b[1] < cut < b[3]
+            )
+            if not cross:
+                sep = min(get_box(it)[1] for it in below) - max(get_box(it)[3] for it in above)
+                if sep > best_y_gap:
+                    best_y_gap = sep
+                    best_y = cut
+        if best_y is not None:
+            above = [item for item, b in zip(sub, boxes) if (b[1] + b[3]) * 0.5 < best_y]
+            below = [item for item, b in zip(sub, boxes) if (b[1] + b[3]) * 0.5 >= best_y]
+            return _rec(above) + _rec(below)
+
+        xs = sorted({b[0] for b in boxes} | {b[2] for b in boxes})
+        best_x = None
+        best_x_gap = -10**9
+        for i in range(len(xs) - 1):
+            cut = (xs[i] + xs[i + 1]) // 2
+            right = [item for item, b in zip(sub, boxes) if (b[0] + b[2]) * 0.5 >= cut]
+            left = [item for item, b in zip(sub, boxes) if (b[0] + b[2]) * 0.5 < cut]
+            if not right or not left:
+                continue
+            cross = any(
+                min(b[2] - cut, cut - b[0]) > max(min_cross_px, (b[2] - b[0]) * cross_ratio)
+                for b in boxes
+                if b[0] < cut < b[2]
+            )
+            if not cross:
+                sep = min(get_box(it)[0] for it in right) - max(get_box(it)[2] for it in left)
+                if sep > best_x_gap:
+                    best_x_gap = sep
+                    best_x = cut
+        if best_x is not None:
+            right = [item for item, b in zip(sub, boxes) if (b[0] + b[2]) * 0.5 >= best_x]
+            left = [item for item, b in zip(sub, boxes) if (b[0] + b[2]) * 0.5 < best_x]
+            return _rec(right) + _rec(left)
+
+        return fallback_fn(sub)
+
+    return _rec(list(items))
+
+
+def sort_panels_xy_rtl(
+    boxes: list[tuple[int, int, int, int]],
+) -> list[tuple[int, int, int, int]]:
+    """Order panel frames via recursive XY-cut (top-to-bottom bands, right-to-left columns)."""
+    return _xy_cut_rtl(
+        boxes,
+        get_box=lambda b: b,
+        cross_ratio=0.15,
+        min_cross_px=12,
+        fallback_fn=lambda sub: sorted(sub, key=lambda b: (b[1], -((b[0] + b[2]) * 0.5))),
+    )
+
+
+def _dedupe_panel_boxes(
+    cands: list[tuple[int, int, int, int]],
+) -> list[tuple[int, int, int, int]]:
+    cands_sorted = sorted(cands, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    kept: list[tuple[int, int, int, int]] = []
+    for box in cands_sorted:
+        if any(_overlap_ratio_min(box, ex) > 0.78 for ex in kept):
+            continue
+        kept.append(box)
+    return sort_panels_xy_rtl(kept)
 
 
 def detect_panels(
@@ -293,14 +366,7 @@ def detect_panels(
             continue
         cands.append((x0 + bx, by, x0 + bx + bw, by + bh))
 
-    # Deduplicate overlapping panel rectangles, keeping larger outer frames
-    cands.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
-    kept: list[tuple[int, int, int, int]] = []
-    for box in cands:
-        if any(_overlap_ratio_min(box, ex) > 0.78 for ex in kept):
-            continue
-        kept.append(box)
-    return _sort_boxes_rtl(kept)
+    return _dedupe_panel_boxes(cands)
 
 
 def detect_spread_split(
@@ -349,10 +415,8 @@ def detect_spread_split(
     return best_x
 
 
-def _sort_manga_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
-    """Order text blocks right-to-left within horizontal bands, top-to-bottom."""
-    if not bubbles:
-        return bubbles
+def _sort_bands_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
+    """Fallback RTL sort using horizontal bands when bubbles overlap along both axes."""
     sorted_y = sorted(bubbles, key=lambda b: b.y)
     rows: list[list[DetectedBubble]] = []
     for b in sorted_y:
@@ -371,6 +435,20 @@ def _sort_manga_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
     for row in rows:
         row.sort(key=lambda b: -(b.x + b.w * 0.5))
         ordered.extend(row)
+    return ordered
+
+
+def _sort_manga_rtl(bubbles: list[DetectedBubble]) -> list[DetectedBubble]:
+    """Order text blocks within a panel using recursive XY-cut (bands then RTL columns)."""
+    if not bubbles:
+        return bubbles
+    ordered = _xy_cut_rtl(
+        bubbles,
+        get_box=lambda b: (b.x, b.y, b.x + b.w, b.y + b.h),
+        cross_ratio=0.0,
+        min_cross_px=0,
+        fallback_fn=_sort_bands_rtl,
+    )
     for idx, b in enumerate(ordered):
         b.index = idx
     return ordered
@@ -394,17 +472,20 @@ def sort_bubbles_with_panels(
         lx2, ly2 = lx1 + b.w, ly1 + b.h
         cx, cy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
         best_p = -1
-        best_ratio = 0.0
+        best_score = (-1.0, 0)
         b_area = max(1, b.w * b.h)
         for p_idx, (px1, py1, px2, py2) in enumerate(panels):
-            if px1 <= cx <= px2 and py1 <= cy <= py2:
-                best_p = p_idx
-                break
             inter = max(0, min(lx2, px2) - max(lx1, px1)) * max(0, min(ly2, py2) - max(ly1, py1))
+            if inter <= 0:
+                continue
             ratio = inter / float(b_area)
-            if ratio >= 0.40 and ratio > best_ratio:
-                best_ratio = ratio
-                best_p = p_idx
+            center_in = px1 <= cx <= px2 and py1 <= cy <= py2
+            if ratio >= 0.35 or center_in:
+                p_area = max(1, (px2 - px1) * (py2 - py1))
+                score = (round(ratio, 3), -p_area)
+                if score > best_score:
+                    best_score = score
+                    best_p = p_idx
         if best_p >= 0:
             buckets[best_p].append(b)
         else:
@@ -429,14 +510,44 @@ class BubblePipeline:
         self._device = _best_device()
         self._processor = None
         self._detector = None
+        self._panel_detector = None
+        self._panel_load_attempted = False
         self._ocr = None
 
     @property
     def device(self) -> str:
         return self._device
 
+    def _load_panel_detector(self) -> None:
+        if self._panel_load_attempted:
+            return
+        self._panel_load_attempted = True
+        try:
+            from huggingface_hub import hf_hub_download
+            from safetensors.torch import load_file
+            from ultralytics import YOLO
+
+            model_ref = resolve_panel_detector_model_id()
+            local_dir = Path(model_ref)
+            if local_dir.is_dir():
+                cfg_path = str(local_dir / "config.json")
+                yaml_path = str(local_dir / "yolo26s-seg.yaml")
+                weights_path = str(local_dir / "model.safetensors")
+            else:
+                cfg_path = hf_hub_download(model_ref, "config.json")
+                yaml_path = hf_hub_download(model_ref, "yolo26s-seg.yaml")
+                weights_path = hf_hub_download(model_ref, "model.safetensors")
+
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            ymodel = YOLO(yaml_path, task="segment")
+            ymodel.model.load_state_dict(load_file(weights_path, device="cpu"), strict=True)
+            ymodel.model.names = {int(k): v for k, v in cfg["names"].items()}
+            self._panel_detector = ymodel
+        except Exception:
+            self._panel_detector = None
+
     def ensure_loaded(self) -> None:
-        """Load RT-DETR-v2 comic detector and manga-ocr onto the best device (MPS on Apple Silicon)."""
+        """Load RT-DETR-v2 comic detector, Koharu YOLO26s panel detector, and manga-ocr."""
         with self._lock:
             if self._detector is None or self._processor is None:
                 from transformers import AutoImageProcessor, RTDetrV2ForObjectDetection
@@ -448,11 +559,43 @@ class BubblePipeline:
                     .to(self._device)
                     .eval()
                 )
+            if not self._panel_load_attempted:
+                self._load_panel_detector()
             if self._ocr is None:
                 from manga_ocr import MangaOcr
 
                 ocr_path = resolve_manga_ocr_path()
                 self._ocr = MangaOcr(pretrained_model_name_or_path=ocr_path)
+
+    def _detect_panel_boxes(
+        self,
+        image: Image.Image,
+        confidence: float = 0.40,
+    ) -> list[tuple[int, int, int, int]]:
+        """Run Koharu YOLO26s layout model to detect manga panel frames."""
+        if self._panel_detector is None:
+            return []
+        res = self._panel_detector.predict(
+            image,
+            imgsz=1280,
+            conf=0.25,
+            iou=0.7,
+            device=self._device,
+            verbose=False,
+        )[0]
+        img_w, img_h = image.size
+        frames: list[tuple[int, int, int, int]] = []
+        for cls_id, score, xyxy in zip(
+            res.boxes.cls.tolist(), res.boxes.conf.tolist(), res.boxes.xyxy.tolist()
+        ):
+            if res.names[int(cls_id)] != "frame" or float(score) < confidence:
+                continue
+            x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(img_w, x2), min(img_h, y2)
+            if x2 - x1 >= 32 and y2 - y1 >= 32:
+                frames.append((x1, y1, x2, y2))
+        return _dedupe_panel_boxes(frames)
 
     def _detect_raw_boxes(
         self,
@@ -660,18 +803,23 @@ class BubblePipeline:
 
         cand_boxes = [c[2] for c in kept_candidates]
         split_x = detect_spread_split(img_np, cand_boxes) if split_spread else None
+        all_panels = self._detect_panel_boxes(image)
         if split_x is not None:
             right_cands = [c for c in kept_candidates if ((c[2][0] + c[2][2]) * 0.5) >= split_x]
             left_cands = [c for c in kept_candidates if ((c[2][0] + c[2][2]) * 0.5) < split_x]
             if right_cands and left_cands:
-                right_panels = detect_panels(img_np, x_bounds=(split_x, img_w))
-                left_panels = detect_panels(img_np, x_bounds=(0, split_x))
+                right_panels = sort_panels_xy_rtl(
+                    [p for p in all_panels if (p[0] + p[2]) * 0.5 >= split_x]
+                ) or detect_panels(img_np, x_bounds=(split_x, img_w))
+                left_panels = sort_panels_xy_rtl(
+                    [p for p in all_panels if (p[0] + p[2]) * 0.5 < split_x]
+                ) or detect_panels(img_np, x_bounds=(0, split_x))
                 return img_np, bubble_containers, [
                     (right_cands, right_panels),
                     (left_cands, left_panels),
                 ]
 
-        panels = detect_panels(img_np)
+        panels = all_panels or detect_panels(img_np)
         return img_np, bubble_containers, [(kept_candidates, panels)]
 
     def detect_and_ocr(

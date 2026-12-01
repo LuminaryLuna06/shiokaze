@@ -28,6 +28,7 @@ from shiokaze.pipeline import (
     detect_panels,
     detect_spread_split,
     sort_bubbles_with_panels,
+    sort_panels_xy_rtl,
 )
 from shiokaze.translator import (
     _CACHE,
@@ -1040,6 +1041,27 @@ class TestPipelineHelpers(unittest.TestCase):
         b_p2 = DetectedBubble(1, 200, 90, 80, 60, 0.9, "二", (255, 255, 255), (0, 0, 0))
         ordered = sort_bubbles_with_panels([b_p2, b_p1], [(640, 40, 1150, 760), (50, 40, 560, 760)])
         self.assertEqual([b.jp_text for b in ordered], ["一", "二"])
+
+    def test_xy_cut_panel_order_and_best_overlap_assignment(self) -> None:
+        # Multi-column manga layout:
+        # Top wide panel, then 3 columns below (Right stacked 2 panels, Center tall, Left tall)
+        top = (1260, 0, 2338, 840)
+        r_mid = (1892, 857, 2235, 1179)
+        r_bot = (1886, 1199, 2337, 1671)
+        c_tall = (1482, 871, 1882, 1672)
+        l_tall = (1257, 856, 1476, 1564)
+
+        ordered_panels = sort_panels_xy_rtl([l_tall, r_bot, c_tall, r_mid, top])
+        self.assertEqual(ordered_panels, [top, r_mid, r_bot, c_tall, l_tall])
+
+        # Edge-overlapping panels: bubble belongs 100% to p_left even though its center clips p_wide by 2px
+        p_wide = (345, 0, 1085, 1209)
+        p_left = (103, 619, 449, 1238)
+        b_wide = DetectedBubble(0, 900, 100, 100, 100, 0.9, "一", (255, 255, 255), (0, 0, 0))
+        b_edge = DetectedBubble(1, 288, 625, 118, 233, 0.9, "二", (255, 255, 255), (0, 0, 0))
+        b_left2 = DetectedBubble(2, 120, 900, 100, 100, 0.9, "三", (255, 255, 255), (0, 0, 0))
+        sorted_b = sort_bubbles_with_panels([b_edge, b_left2, b_wide], [p_wide, p_left])
+        self.assertEqual([b.jp_text for b in sorted_b], ["一", "二", "三"])
     def test_color_sampling(self) -> None:
         white_bubble = np.full((100, 100, 3), 255, dtype=np.uint8)
         white_bubble[40:60, 40:60] = 0
@@ -1059,6 +1081,16 @@ class TestPipelineHelpers(unittest.TestCase):
         b_bottom = DetectedBubble(2, 200, 260, 80, 100, 0.9, "下", (255, 255, 255), (0, 0, 0))
         ordered = _sort_manga_rtl([b_left, b_bottom, b_right])
         self.assertEqual([b.jp_text for b in ordered], ["右", "左", "下"])
+
+        # Wide panel with side-by-side dialogue pairs (like 2page3/2page4): read right pair top-to-bottom first
+        r_top = DetectedBubble(0, 925, 662, 91, 136, 0.9, "R1", (255, 255, 255), (0, 0, 0))
+        r_bot = DetectedBubble(1, 827, 752, 90, 140, 0.9, "R2", (255, 255, 255), (0, 0, 0))
+        c_top = DetectedBubble(2, 479, 663, 100, 144, 0.9, "C1", (255, 255, 255), (0, 0, 0))
+        c_bot = DetectedBubble(3, 390, 780, 115, 132, 0.9, "C2", (255, 255, 255), (0, 0, 0))
+        l_top = DetectedBubble(4, 235, 668, 138, 231, 0.9, "L1", (255, 255, 255), (0, 0, 0))
+        l_bot = DetectedBubble(5, 126, 689, 127, 218, 0.9, "L2", (255, 255, 255), (0, 0, 0))
+        wide_ordered = _sort_manga_rtl([l_bot, c_top, r_bot, l_top, c_bot, r_top])
+        self.assertEqual([b.jp_text for b in wide_ordered], ["R1", "R2", "C1", "C2", "L1", "L2"])
 
     def test_hyphenate_long_words(self) -> None:
         _app = QApplication.instance() or QApplication([])
