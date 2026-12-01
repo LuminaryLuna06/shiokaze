@@ -81,7 +81,9 @@ def _sample_bubble_colors(
     """Sample dominant background color inside a text block and matching high-contrast ink color."""
     if crop_rgb.size == 0:
         return (255, 255, 255), (20, 20, 20)
-    flat = crop_rgb.reshape(-1, 3)
+    h, w = crop_rgb.shape[:2]
+    step = 2 if h * w > 4096 else 1
+    flat = crop_rgb[::step, ::step].reshape(-1, 3)
     med = np.median(flat, axis=0)
     r, g, b = int(med[0]), int(med[1]), int(med[2])
     luma = 0.299 * r + 0.587 * g + 0.114 * b
@@ -142,11 +144,14 @@ def _extract_bubble_contour(
     if roi.size == 0:
         return None, own_box
 
-    bg = np.array(bg_rgb, dtype=np.int16)
-    diff = np.linalg.norm(roi.astype(np.int16) - bg, axis=2)
-    bg_mask = (diff < 46).astype(np.uint8)
+    # Squared Euclidean distance < 46^2 (2116) matches L2 norm < 46 without float64/sqrt
+    r0, g0, b0 = bg_rgb
+    dr = roi[:, :, 0].astype(np.int32) - r0
+    dg = roi[:, :, 1].astype(np.int32) - g0
+    db = roi[:, :, 2].astype(np.int32) - b0
+    bg_mask = ((dr * dr + dg * dg + db * db) < 2116).astype(np.uint8)
 
-    num_labels, labels = cv2.connectedComponents(bg_mask)
+    _num_labels, labels = cv2.connectedComponents(bg_mask)
     lt_x1, lt_y1 = tx1 - rx1, ty1 - ry1
     lt_x2, lt_y2 = tx2 - rx1, ty2 - ry1
     sub_labels = labels[lt_y1:lt_y2, lt_x1:lt_x2]
@@ -154,19 +159,17 @@ def _extract_bubble_contour(
     if valid.size == 0:
         return None, own_box
 
-    vals, counts = np.unique(valid, return_counts=True)
-    best_lbl = int(vals[np.argmax(counts)])
+    best_lbl = int(np.bincount(valid).argmax())
     comp = (labels == best_lbl).astype(np.uint8) * 255
 
     # Fill internal Japanese text glyphs inside the bubble interior
     contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None, own_box
-    filled = np.zeros_like(comp)
-    cv2.drawContours(filled, contours, -1, 255, thickness=-1)
+    part = np.zeros_like(comp)
+    cv2.drawContours(part, contours, -1, 255, thickness=-1)
 
     # Guard against open borders (broken outline leaking into page margin): keep within clip box
-    clip = np.zeros_like(comp)
     if parent_bubble is not None:
         cx1 = max(0, parent_bubble[0] - rx1)
         cy1 = max(0, parent_bubble[1] - ry1)
@@ -177,16 +180,20 @@ def _extract_bubble_contour(
         cy1 = max(0, lt_y1 - 10)
         cx2 = min(rx2 - rx1, lt_x2 + 10)
         cy2 = min(ry2 - ry1, lt_y2 + 10)
-    clip[cy1:cy2, cx1:cx2] = 255
-    part = cv2.bitwise_and(filled, clip)
 
-    # Ensure all of own_box's interior text area stays covered even if a line slightly crossed bg threshold
-    own_mask = np.zeros_like(part)
-    own_mask[lt_y1:lt_y2, lt_x1:lt_x2] = 255
-    # Only include own_mask pixels where the bubble interior or text resides (keep border-safe)
-    part = cv2.bitwise_or(part, cv2.bitwise_and(own_mask, filled))
+    # Save own_box interior slice before clipping in-place so text area stays covered
+    own_slice = part[lt_y1:lt_y2, lt_x1:lt_x2].copy()
+    if cy1 > 0:
+        part[:cy1, :] = 0
+    if cy2 < part.shape[0]:
+        part[cy2:, :] = 0
+    if cx1 > 0:
+        part[:, :cx1] = 0
+    if cx2 < part.shape[1]:
+        part[:, cx2:] = 0
+    part[lt_y1:lt_y2, lt_x1:lt_x2] |= own_slice
 
-    # Voronoi partition when multiple text blocks share the same ROI (e.g. conjoined bubbles)
+    # Voronoi partition via 1D separable distance vectors when other text blocks share the ROI
     others = [
         b
         for b in all_text_boxes
@@ -194,18 +201,17 @@ def _extract_bubble_contour(
         and not (b[2] <= rx1 or b[0] >= rx2 or b[3] <= ry1 or b[1] >= ry2)
     ]
     if others:
-        rh, rw = part.shape
-        yy, xx = np.mgrid[ry1:ry2, rx1:rx2]
-        own_dx = np.maximum(0, np.maximum(tx1 - xx, xx - tx2))
-        own_dy = np.maximum(0, np.maximum(ty1 - yy, yy - ty2))
-        own_d2 = own_dx * own_dx + own_dy * own_dy
-        voronoi = np.ones((rh, rw), dtype=bool)
+        xs = np.arange(rx1, rx2, dtype=np.int32)
+        ys = np.arange(ry1, ry2, dtype=np.int32)
+        own_dx2 = np.maximum(0, np.maximum(tx1 - xs, xs - tx2)) ** 2
+        own_dy2 = np.maximum(0, np.maximum(ty1 - ys, ys - ty2)) ** 2
+        own_d2 = own_dy2[:, None] + own_dx2[None, :]
+        voronoi = np.ones(part.shape, dtype=bool)
         for ox1, oy1, ox2, oy2 in others:
-            odx = np.maximum(0, np.maximum(ox1 - xx, xx - ox2))
-            ody = np.maximum(0, np.maximum(oy1 - yy, yy - oy2))
-            od2 = odx * odx + ody * ody
-            voronoi &= own_d2 <= od2
-        part = np.where(voronoi, part, 0).astype(np.uint8)
+            odx2 = np.maximum(0, np.maximum(ox1 - xs, xs - ox2)) ** 2
+            ody2 = np.maximum(0, np.maximum(oy1 - ys, ys - oy2)) ** 2
+            voronoi &= own_d2 <= (ody2[:, None] + odx2[None, :])
+        part[~voronoi] = 0
 
     p_contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not p_contours:
@@ -306,27 +312,31 @@ def detect_spread_split(
     if img_w < img_h * 1.05 or img_w < 200:
         return None
 
-    gray = (cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY) if img_np.ndim == 3 else img_np).astype(np.float32)
     x_start = max(1, int(img_w * 0.38))
     x_end = min(img_w - 1, int(img_w * 0.62))
     if x_end <= x_start:
         return None
 
-    col_stds = gray[:, x_start:x_end].std(axis=0)
-    col_edges = np.abs(gray[:, x_start + 1 : x_end + 1] - gray[:, x_start - 1 : x_end - 1]).mean(axis=0)
+    strip = img_np[:, x_start - 1 : x_end + 1]
+    gray_strip = (
+        cv2.cvtColor(strip, cv2.COLOR_RGB2GRAY) if strip.ndim == 3 else strip
+    ).astype(np.float32)
 
-    best_x = None
-    best_score = float("inf")
-    for idx, x in enumerate(range(x_start, x_end)):
-        box_hits = sum(1 for bx1, _by1, bx2, _by2 in (boxes or ()) if bx1 < x < bx2)
-        center_pen = abs(x - img_w * 0.5) / float(img_w)
-        score = box_hits * 1000.0 + float(col_stds[idx]) + float(col_edges[idx]) * 1.5 + center_pen * 35.0
-        if score < best_score:
-            best_score = score
-            best_x = x
+    col_stds = gray_strip[:, 1:-1].std(axis=0)
+    col_edges = np.abs(gray_strip[:, 2:] - gray_strip[:, :-2]).mean(axis=0)
 
-    if best_x is None:
-        return None
+    xs = np.arange(x_start, x_end, dtype=np.float32)
+    scores = col_stds + col_edges * 1.5 + (np.abs(xs - img_w * 0.5) / float(img_w)) * 35.0
+    if boxes:
+        box_hits = np.zeros(x_end - x_start, dtype=np.float32)
+        for bx1, _by1, bx2, _by2 in boxes:
+            lo = max(0, bx1 + 1 - x_start)
+            hi = min(x_end - x_start, bx2 - x_start)
+            if lo < hi:
+                box_hits[lo:hi] += 1000.0
+        scores += box_hits
+
+    best_x = int(x_start + int(np.argmin(scores)))
 
     if boxes is not None:
         if len(boxes) < 3:

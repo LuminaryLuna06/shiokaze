@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import OrderedDict
+from collections.abc import Callable
 
 import httpx
 
@@ -12,13 +13,13 @@ from .config import Settings
 
 _SYSTEM_PROMPT = (
     "You are an expert Japanese-to-English manga translator. "
-    "You receive an ordered JSON list of speech bubbles, narration boxes, and floating/SFX text from a single manga screen "
+    "You receive an ordered JSON object mapping bubble id strings to Japanese text from a single manga screen "
     "(already sorted in Japanese right-to-left reading order). "
     "Translate each item into natural, punchy, idiomatic manga English that fits comfortably inside its box. "
     "For sound effects (SFX), give a concise italicized-style cue like *bam* or *ding-dong*. "
     "Use surrounding items for pronoun/context continuity. "
-    "Return ONLY valid JSON matching: "
-    '{"translations": [{"id": 0, "en": "..."}]} with every input id preserved.'
+    'Return ONLY a valid flat JSON object mapping each id string to its English translation: {"0": "...", "1": "..."} '
+    "with every input id preserved."
 )
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -64,22 +65,166 @@ class TranslationCache:
 _CACHE = TranslationCache()
 
 
+def _build_user_payload(jp_texts: list[str]) -> str:
+    """Encode ordered Japanese bubble lines as a compact `{id: jp}` JSON object."""
+    return json.dumps({str(i): text for i, text in enumerate(jp_texts)}, ensure_ascii=False)
+
+
+def _is_compact_map(obj: object) -> bool:
+    return isinstance(obj, dict) and any(str(k).isdigit() for k in obj)
+
+
+class _IncrementalJsonMapParser:
+    """Incrementally extracts completed `\"<id>\": \"<text>\"` pairs from a JSON object stream."""
+
+    def __init__(self) -> None:
+        self._brace_depth = 0
+        self._bracket_depth = 0
+        self._in_string = False
+        self._escape = False
+        self._str_buf: list[str] = []
+        self._pending_key: str | None = None
+        self._expect_colon = False
+        self._expect_value = False
+        self._done = False
+        self._emitted_ids: set[int] = set()
+
+    def feed(self, chunk: str) -> list[tuple[int, str]]:
+        """Consume a streamed text delta and return any newly completed `(id, text)` pairs."""
+        if not chunk or self._done:
+            return []
+
+        ready: list[tuple[int, str]] = []
+        for ch in chunk:
+            if self._done:
+                break
+
+            if self._in_string:
+                self._str_buf.append(ch)
+                if self._escape:
+                    self._escape = False
+                elif ch == "\\":
+                    self._escape = True
+                elif ch == '"':
+                    self._in_string = False
+                    raw_literal = "".join(self._str_buf)
+                    self._str_buf.clear()
+                    try:
+                        decoded = json.loads(raw_literal)
+                    except json.JSONDecodeError:
+                        decoded = raw_literal[1:-1]
+
+                    if self._brace_depth == 1 and self._bracket_depth == 0:
+                        if self._expect_value:
+                            if self._pending_key is not None and self._pending_key.isdigit():
+                                idx = int(self._pending_key)
+                                if idx not in self._emitted_ids:
+                                    self._emitted_ids.add(idx)
+                                    ready.append((idx, str(decoded).strip()))
+                            self._pending_key = None
+                            self._expect_value = False
+                        else:
+                            self._pending_key = str(decoded)
+                            self._expect_colon = True
+                continue
+
+            if ch == "{":
+                if self._brace_depth == 1 and self._bracket_depth == 0 and self._expect_value:
+                    self._pending_key = None
+                    self._expect_value = False
+                self._brace_depth += 1
+            elif ch == "}":
+                if self._brace_depth > 0:
+                    self._brace_depth -= 1
+                    if self._brace_depth == 0:
+                        self._done = True
+            elif self._brace_depth == 0:
+                # Ignore any leading prose/fences before the outer JSON object begins
+                continue
+            elif ch == "[":
+                if self._brace_depth == 1 and self._bracket_depth == 0 and self._expect_value:
+                    self._pending_key = None
+                    self._expect_value = False
+                self._bracket_depth += 1
+            elif ch == "]":
+                if self._bracket_depth > 0:
+                    self._bracket_depth -= 1
+            elif ch == '"':
+                self._in_string = True
+                self._escape = False
+                self._str_buf = ['"']
+            elif self._brace_depth == 1 and self._bracket_depth == 0:
+                if ch == ":" and self._expect_colon:
+                    self._expect_colon = False
+                    self._expect_value = True
+                elif ch == ",":
+                    self._pending_key = None
+                    self._expect_colon = False
+                    self._expect_value = False
+                elif not ch.isspace() and self._expect_colon:
+                    self._pending_key = None
+                    self._expect_colon = False
+
+        return ready
+
+
 def _parse_json_translations(raw_text: str, count: int) -> list[str]:
     cleaned = _FENCE_RE.sub("", raw_text.strip()).strip()
-    # Extract first JSON object or array if surrounding prose appeared
-    obj_start = cleaned.find("{")
-    arr_start = cleaned.find("[")
-    if obj_start != -1 and (arr_start == -1 or obj_start < arr_start):
-        cleaned = cleaned[obj_start : cleaned.rfind("}") + 1]
-    elif arr_start != -1:
-        cleaned = cleaned[arr_start : cleaned.rfind("]") + 1]
+    decoder = json.JSONDecoder()
+    first_err: json.JSONDecodeError | None = None
+    fallback_data = None
+    data = None
 
-    data = json.loads(cleaned)
+    # Scan for the first valid JSON object/array with raw_decode so trailing blocks or notes
+    # (which previously caused `Extra data` via rfind) are cleanly ignored.
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        obj_pos = cleaned.find("{", idx)
+        arr_pos = cleaned.find("[", idx)
+        candidates = [p for p in (obj_pos, arr_pos) if p != -1]
+        if not candidates:
+            break
+        start = min(candidates)
+        try:
+            parsed, end = decoder.raw_decode(cleaned, start)
+        except json.JSONDecodeError as exc:
+            if first_err is None:
+                first_err = exc
+            idx = start + 1
+            continue
+
+        if _is_compact_map(parsed) or (
+            isinstance(parsed, dict) and isinstance(parsed.get("translations"), list)
+        ):
+            data = parsed
+            break
+        if isinstance(parsed, list) and fallback_data is None:
+            fallback_data = parsed
+        elif isinstance(parsed, dict) and fallback_data is None:
+            fallback_data = parsed
+        idx = max(end, start + 1)
+
+    if data is None:
+        if fallback_data is not None:
+            data = fallback_data
+        elif first_err is not None:
+            raise first_err
+        else:
+            raise TranslationError("Model returned unexpected JSON structure.")
+
+    mapped: dict[int, str] = {}
+    if isinstance(data, dict) and "translations" not in data:
+        for k, v in data.items():
+            if str(k).isdigit():
+                mapped[int(k)] = str(v).strip()
+        if mapped:
+            return [mapped.get(i, "") for i in range(count)]
+
     items = data.get("translations", data) if isinstance(data, dict) else data
     if not isinstance(items, list):
         raise TranslationError("Model returned unexpected JSON structure.")
 
-    mapped: dict[int, str] = {}
     for pos, entry in enumerate(items):
         if isinstance(entry, dict):
             idx = int(entry.get("id", pos))
@@ -168,6 +313,88 @@ def _gemini_thinking_config(model: str, thinking_enabled: bool, effort: str) -> 
     return None, 2048
 
 
+def _iter_sse_json_events(resp: httpx.Response):
+    """Yield decoded JSON objects from `data:` lines of an SSE response."""
+    for raw_line in resp.iter_lines():
+        line = raw_line.strip()
+        if not line or not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            yield json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+
+
+def _stream_json_translation(
+    url: str,
+    body: dict,
+    headers: dict[str, str],
+    extract_delta: Callable[[dict], str],
+    count: int,
+    on_bubble: Callable[[int, str], None],
+    should_cancel: Callable[[], bool] | None,
+    provider_label: str,
+) -> tuple[list[str], bool]:
+    """Stream SSE chunks, emit completed `(id, text)` bubbles, and return `(translations, cancelled)`."""
+    parser = _IncrementalJsonMapParser()
+    raw_chunks: list[str] = []
+    streamed: dict[int, str] = {}
+    cancelled = False
+
+    with httpx.Client(timeout=45.0) as client:
+        with client.stream("POST", url, json=body, headers=headers) as resp:
+            if resp.status_code >= 400:
+                resp.read()
+                raise TranslationError(f"{provider_label} API {resp.status_code}: {resp.text[:300]}")
+
+            for event in _iter_sse_json_events(resp):
+                if should_cancel is not None and should_cancel():
+                    cancelled = True
+                    break
+                delta = extract_delta(event)
+                if not delta:
+                    continue
+                raw_chunks.append(delta)
+                for idx, en_text in parser.feed(delta):
+                    if 0 <= idx < count:
+                        streamed[idx] = en_text
+                        on_bubble(idx, en_text)
+
+    if cancelled:
+        return [streamed.get(i, "") for i in range(count)], True
+
+    if len(streamed) == count:
+        return [streamed[i] for i in range(count)], False
+
+    parsed = _parse_json_translations("".join(raw_chunks), count)
+    for idx, text in enumerate(parsed):
+        if idx not in streamed and text:
+            on_bubble(idx, text)
+    return [streamed.get(i, parsed[i]) for i in range(count)], False
+
+
+def _extract_claude_sse_delta(event: dict) -> str:
+    if event.get("type") != "content_block_delta":
+        return ""
+    delta = event.get("delta")
+    if isinstance(delta, dict) and delta.get("type") == "text_delta":
+        return str(delta.get("text", ""))
+    return ""
+
+
+def _extract_gemini_sse_delta(event: dict) -> str:
+    candidates = event.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    parts = candidates[0].get("content", {}).get("parts", [])
+    return "".join(
+        str(p.get("text", "")) for p in parts if "text" in p and not p.get("thought")
+    )
+
+
 def _translate_claude(
     jp_texts: list[str],
     api_key: str,
@@ -176,13 +403,14 @@ def _translate_claude(
     thinking_enabled: bool = False,
     thinking_effort: str = "medium",
     temperature: float | None = None,
-) -> list[str]:
+    on_bubble: Callable[[int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[list[str], bool]:
     if not api_key.strip():
         raise TranslationError(
             "Anthropic API key is missing. Add it in Shiokaze settings."
         )
 
-    payload_items = [{"id": i, "jp": text} for i, text in enumerate(jp_texts)]
     body: dict = {
         "model": model.strip(),
         "max_tokens": 2048,
@@ -190,7 +418,7 @@ def _translate_claude(
         "messages": [
             {
                 "role": "user",
-                "content": json.dumps({"bubbles": payload_items}, ensure_ascii=False),
+                "content": _build_user_payload(jp_texts),
             }
         ],
     }
@@ -207,10 +435,22 @@ def _translate_claude(
         "content-type": "application/json",
     }
 
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(
-            "https://api.anthropic.com/v1/messages", json=body, headers=headers
+    url = "https://api.anthropic.com/v1/messages"
+    if on_bubble is not None:
+        body["stream"] = True
+        return _stream_json_translation(
+            url,
+            body,
+            headers,
+            _extract_claude_sse_delta,
+            len(jp_texts),
+            on_bubble,
+            should_cancel,
+            "Claude",
         )
+
+    with httpx.Client(timeout=45.0) as client:
+        resp = client.post(url, json=body, headers=headers)
 
     if resp.status_code >= 400:
         raise TranslationError(f"Claude API {resp.status_code}: {resp.text[:300]}")
@@ -222,7 +462,7 @@ def _translate_claude(
         if block.get("type") == "text"
     ]
     raw_text = "\n".join(text_blocks)
-    return _parse_json_translations(raw_text, len(jp_texts))
+    return _parse_json_translations(raw_text, len(jp_texts)), False
 
 
 def _translate_gemini(
@@ -233,15 +473,15 @@ def _translate_gemini(
     thinking_enabled: bool = False,
     thinking_effort: str = "medium",
     temperature: float | None = None,
-) -> list[str]:
+    on_bubble: Callable[[int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[list[str], bool]:
     if not api_key.strip():
         raise TranslationError(
             "Gemini API key is missing. Add it in Shiokaze settings."
         )
 
-    payload_items = [{"id": i, "jp": text} for i, text in enumerate(jp_texts)]
     model_id = model.strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
     thinking_cfg, max_out = _gemini_thinking_config(model_id, thinking_enabled, thinking_effort)
     gen_cfg: dict = {
         "responseMimeType": "application/json",
@@ -257,9 +497,7 @@ def _translate_gemini(
         "contents": [
             {
                 "role": "user",
-                "parts": [
-                    {"text": json.dumps({"bubbles": payload_items}, ensure_ascii=False)}
-                ],
+                "parts": [{"text": _build_user_payload(jp_texts)}],
             }
         ],
         "generationConfig": gen_cfg,
@@ -269,6 +507,20 @@ def _translate_gemini(
         "content-type": "application/json",
     }
 
+    if on_bubble is not None:
+        stream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:streamGenerateContent?alt=sse"
+        return _stream_json_translation(
+            stream_url,
+            body,
+            headers,
+            _extract_gemini_sse_delta,
+            len(jp_texts),
+            on_bubble,
+            should_cancel,
+            "Gemini",
+        )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
     with httpx.Client(timeout=45.0) as client:
         resp = client.post(url, json=body, headers=headers)
 
@@ -281,10 +533,15 @@ def _translate_gemini(
         raise TranslationError("Gemini returned no candidates.")
     parts = candidates[0].get("content", {}).get("parts", [])
     raw_text = "\n".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
-    return _parse_json_translations(raw_text, len(jp_texts))
+    return _parse_json_translations(raw_text, len(jp_texts)), False
 
 
-def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
+def translate_bubbles(
+    jp_texts: list[str],
+    settings: Settings,
+    on_bubble: Callable[[int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[str]:
     """Translate ordered Japanese bubble transcripts to English using Claude or Gemini."""
     if not jp_texts:
         return []
@@ -315,11 +572,16 @@ def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
     )
     cached = _CACHE.get(cache_key)
     if cached is not None:
+        if on_bubble is not None:
+            for idx, en_text in enumerate(cached):
+                if should_cancel is not None and should_cancel():
+                    break
+                on_bubble(idx, en_text)
         return cached
 
     system_prompt = _build_system_prompt(context)
     if provider == "claude":
-        result = _translate_claude(
+        result, cancelled = _translate_claude(
             jp_texts,
             settings.anthropic_api_key,
             model,
@@ -327,9 +589,11 @@ def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
             thinking_enabled=thinking_enabled,
             thinking_effort=thinking_effort,
             temperature=effective_temp,
+            on_bubble=on_bubble,
+            should_cancel=should_cancel,
         )
     elif provider == "gemini":
-        result = _translate_gemini(
+        result, cancelled = _translate_gemini(
             jp_texts,
             settings.gemini_api_key,
             model,
@@ -337,9 +601,12 @@ def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
             thinking_enabled=thinking_enabled,
             thinking_effort=thinking_effort,
             temperature=effective_temp,
+            on_bubble=on_bubble,
+            should_cancel=should_cancel,
         )
     else:
         raise TranslationError(f"Unsupported provider: {provider}")
 
-    _CACHE.put(cache_key, result)
+    if not cancelled:
+        _CACHE.put(cache_key, result)
     return result

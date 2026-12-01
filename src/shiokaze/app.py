@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+import inspect
 import sys
 import threading
 import time
@@ -1048,6 +1049,32 @@ class ShiokazeWindow(QWidget):
             for b, en_text in zip(bubbles, translations)
         ]
 
+    @staticmethod
+    def _call_translate_bubbles(
+        jp_texts: list[str],
+        settings: Settings,
+        on_bubble=None,
+        should_cancel=None,
+    ) -> list[str]:
+        """Invoke `translate_bubbles`, passing streaming callbacks when supported."""
+        target = getattr(translate_bubbles, "side_effect", None)
+        fn = target if callable(target) else translate_bubbles
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports_stream = "on_bubble" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if supports_stream:
+            return translate_bubbles(
+                jp_texts,
+                settings,
+                on_bubble=on_bubble,
+                should_cancel=should_cancel,
+            )
+        return translate_bubbles(jp_texts, settings)
+
     def trigger_snapshot(self) -> None:
         if self._busy:
             return
@@ -1091,15 +1118,49 @@ class ShiokazeWindow(QWidget):
             provider_label = "Claude" if self.settings.provider == "claude" else "Gemini"
             settings_snapshot = replace(self.settings)
             page_jobs: list[tuple[int, int, list, Future]] = []
+            items_lock = threading.Lock()
+            page_slots: dict[int, list[BubbleOverlayItem | None]] = {}
+
+            def emit_streamed_bubble(page_idx: int, page_bubbles: list, b_idx: int, en_text: str) -> None:
+                if run_id != self._active_run_id or not (0 <= b_idx < len(page_bubbles)):
+                    return
+                text = en_text.strip()
+                if not text:
+                    return
+                item = self._build_overlay_items([page_bubbles[b_idx]], [text])[0]
+                with items_lock:
+                    slots = page_slots.get(page_idx)
+                    if slots is None or b_idx >= len(slots):
+                        return
+                    slots[b_idx] = item
+                    snapshot = [
+                        it
+                        for p in sorted(page_slots)
+                        for it in page_slots[p]
+                        if it is not None
+                    ]
+                    total_expected = sum(len(s) for s in page_slots.values())
+                    if run_id == self._active_run_id and snapshot:
+                        self.bubbles_ready.emit(
+                            snapshot,
+                            f"Translating {len(snapshot)}/{total_expected} bubbles...",
+                        )
+
             with ThreadPoolExecutor(max_workers=2) as pool:
 
                 def on_page_ready(page_idx: int, total_pages: int, page_bubbles: list) -> None:
                     if run_id != self._active_run_id or not page_bubbles:
                         return
+                    with items_lock:
+                        page_slots[page_idx] = [None] * len(page_bubbles)
                     fut = pool.submit(
-                        translate_bubbles,
+                        self._call_translate_bubbles,
                         [b.jp_text for b in page_bubbles],
                         settings_snapshot,
+                        on_bubble=lambda b_idx, en_text, p_idx=page_idx, p_bubs=page_bubbles: emit_streamed_bubble(
+                            p_idx, p_bubs, b_idx, en_text
+                        ),
+                        should_cancel=lambda: run_id != self._active_run_id,
                     )
                     page_jobs.append((page_idx, total_pages, page_bubbles, fut))
                     if page_idx == 0 and total_pages > 1:
@@ -1128,10 +1189,16 @@ class ShiokazeWindow(QWidget):
                     self.status_updated.emit(
                         f"Found {len(bubbles)} bubbles ({t_ocr:.2f}s) • Translating with {provider_label}..."
                     )
+                    with items_lock:
+                        page_slots[0] = [None] * len(bubbles)
                     fut = pool.submit(
-                        translate_bubbles,
+                        self._call_translate_bubbles,
                         [b.jp_text for b in bubbles],
                         settings_snapshot,
+                        on_bubble=lambda b_idx, en_text: emit_streamed_bubble(
+                            0, bubbles, b_idx, en_text
+                        ),
+                        should_cancel=lambda: run_id != self._active_run_id,
                     )
                     page_jobs.append((0, 1, bubbles, fut))
 
@@ -1142,6 +1209,8 @@ class ShiokazeWindow(QWidget):
                     if run_id != self._active_run_id:
                         return
                     page_items = self._build_overlay_items(page_bubbles, translations)
+                    with items_lock:
+                        page_slots[page_idx] = list(page_items)
                     all_items.extend(page_items)
                     if idx < total_jobs - 1:
                         self.bubbles_ready.emit(
@@ -1150,15 +1219,17 @@ class ShiokazeWindow(QWidget):
                         )
 
             t_total = time.perf_counter() - t0
+            if run_id != self._active_run_id:
+                return
             self.page_cache.put(curr_gray, origin, scope, all_items)
-            if run_id == self._active_run_id:
-                pages_note = f"{total_jobs} pages • " if total_jobs > 1 else ""
-                self.bubbles_ready.emit(
-                    all_items,
-                    f"Translated {len(all_items)} bubbles ({pages_note}{t_ocr:.2f}s OCR + {t_total:.2f}s total).",
-                )
+            pages_note = f"{total_jobs} pages • " if total_jobs > 1 else ""
+            self.bubbles_ready.emit(
+                all_items,
+                f"Translated {len(all_items)} bubbles ({pages_note}{t_ocr:.2f}s OCR + {t_total:.2f}s total).",
+            )
         except Exception as exc:
-            self.status_updated.emit(f"Error: {exc}")
+            if run_id == self._active_run_id:
+                self.status_updated.emit(f"Error: {exc}")
         finally:
             self._busy = False
             self.busy_changed.emit(False)

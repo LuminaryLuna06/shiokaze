@@ -29,16 +29,38 @@ from shiokaze.pipeline import (
     detect_spread_split,
     sort_bubbles_with_panels,
 )
-from shiokaze.translator import _CACHE, TranslationCache, _parse_json_translations, translate_bubbles
+from shiokaze.translator import (
+    _CACHE,
+    TranslationCache,
+    _IncrementalJsonMapParser,
+    _parse_json_translations,
+    translate_bubbles,
+)
 
 
 class TestTranslator(unittest.TestCase):
     def test_parse_json_variants(self) -> None:
+        compact = '```json\n{"1": "Run!", "0": "Hey!"}\n```'
+        self.assertEqual(_parse_json_translations(compact, 2), ["Hey!", "Run!"])
+
+        compact_extra = '{"0": "Hi!"}\n\n{"0": "Duplicate"}\nNote: {ignored}'
+        self.assertEqual(_parse_json_translations(compact_extra, 1), ["Hi!"])
+
         raw = '```json\n{"translations": [{"id": 0, "en": "Hey!"}, {"id": 1, "en": "Run!"}]}\n```'
         self.assertEqual(_parse_json_translations(raw, 2), ["Hey!", "Run!"])
 
         noisy = 'Here you go:\n{"translations": [{"id": 1, "en": "Second"}, {"id": 0, "en": "First"}]}\nDone.'
         self.assertEqual(_parse_json_translations(noisy, 2), ["First", "Second"])
+
+        # Extra JSON object or trailing braced note on subsequent lines must not raise Extra data
+        extra_obj = '{"translations": [{"id": 0, "en": "Hey!"}]}\n\n{"translations": [{"id": 0, "en": "Duplicate"}]}'
+        self.assertEqual(_parse_json_translations(extra_obj, 1), ["Hey!"])
+
+        trailing_brace = '{"translations": [{"id": 0, "en": "Run!"}]}\n\nNote: {keep short}'
+        self.assertEqual(_parse_json_translations(trailing_brace, 1), ["Run!"])
+
+        leading_bracket = '[Note] Translation:\n{"translations": [{"id": 0, "en": "Wait"}]}'
+        self.assertEqual(_parse_json_translations(leading_bracket, 1), ["Wait"])
 
     def test_claude_payload_omits_deprecated_temperature(self) -> None:
         captured_payloads = []
@@ -48,7 +70,7 @@ class TestTranslator(unittest.TestCase):
             text = ""
 
             def json(self):
-                return {"content": [{"type": "text", "text": '{"translations":[{"id":0,"en":"Hello!"}]}'}]}
+                return {"content": [{"type": "text", "text": '{"0":"Hello!"}'}]}
 
         class FakeClient:
             def __init__(self, *args, **kwargs):
@@ -73,6 +95,7 @@ class TestTranslator(unittest.TestCase):
         _url, body, _headers = captured_payloads[0]
         self.assertNotIn("temperature", body)
         self.assertEqual(body["model"], "claude-sonnet-4-6")
+        self.assertEqual(body["messages"][0]["content"], '{"0": "こんにちは"}')
 
     def test_cache_lru(self) -> None:
         cache = TranslationCache(max_entries=2)
@@ -340,6 +363,141 @@ class TestTranslator(unittest.TestCase):
             cfg12 = captured_calls[-1][1]["generationConfig"]
             self.assertEqual(cfg12["thinkingConfig"], {"thinkingLevel": "minimal"})
             self.assertEqual(cfg12["temperature"], 0.7)
+
+    def test_incremental_json_map_parser(self) -> None:
+        parser = _IncrementalJsonMapParser()
+        chunks = [
+            '```json\n{"0": "Glad',
+            'ly!", "1": "Wait',
+            '\\"here\\"\\nnow", "2": "Go!"}',
+            '\n```\n{"0": "Duplicate"}',
+        ]
+        emitted: list[tuple[int, str]] = []
+        per_step: list[list[tuple[int, str]]] = []
+        for ch in chunks:
+            got = parser.feed(ch)
+            per_step.append(got)
+            emitted.extend(got)
+
+        self.assertEqual(per_step[0], [])
+        self.assertEqual(per_step[1], [(0, "Gladly!")])
+        self.assertEqual(per_step[2], [(1, 'Wait"here"\nnow'), (2, "Go!")])
+        self.assertEqual(per_step[3], [])
+        self.assertEqual(emitted, [(0, "Gladly!"), (1, 'Wait"here"\nnow'), (2, "Go!")])
+
+    def test_streaming_claude_and_gemini_sse(self) -> None:
+        _CACHE._store.clear()
+        stream_requests = []
+
+        class FakeStreamResp:
+            def __init__(self, lines: list[str]) -> None:
+                self.status_code = 200
+                self.text = ""
+                self._lines = lines
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_lines(self):
+                return iter(self._lines)
+
+        class FakeStreamClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def stream(self, method, url, json=None, headers=None):
+                stream_requests.append((method, url, json))
+                if "anthropic" in url:
+                    lines = [
+                        'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}',
+                        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"0\\": \\"Hey"}}',
+                        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"!\\", \\"1\\": \\"Run!\\"}"}}',
+                        "data: [DONE]",
+                    ]
+                else:
+                    lines = [
+                        'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"plan"}]}}]}',
+                        'data: {"candidates":[{"content":{"parts":[{"text":"{\\"0\\": \\"Yo!\\","}]}}]}',
+                        'data: {"candidates":[{"content":{"parts":[{"text":" \\"1\\": \\"Go!\\"}"}]}}]}',
+                    ]
+                return FakeStreamResp(lines)
+
+        with patch("shiokaze.translator.httpx.Client", FakeStreamClient):
+            claude_seen: list[tuple[int, str]] = []
+            s_claude = Settings(
+                provider="claude",
+                anthropic_api_key="sk-ant-test",
+                claude_model="claude-sonnet-4-6",
+                thinking_enabled=True,
+            )
+            res_c = translate_bubbles(
+                ["おい", "逃げろ"],
+                s_claude,
+                on_bubble=lambda i, t: claude_seen.append((i, t)),
+            )
+            self.assertEqual(res_c, ["Hey!", "Run!"])
+            self.assertEqual(claude_seen, [(0, "Hey!"), (1, "Run!")])
+            self.assertTrue(stream_requests[0][2]["stream"])
+
+            # Cached second call replays via on_bubble without hitting network
+            cached_seen: list[tuple[int, str]] = []
+            res_cached = translate_bubbles(
+                ["おい", "逃げろ"],
+                s_claude,
+                on_bubble=lambda i, t: cached_seen.append((i, t)),
+            )
+            self.assertEqual(res_cached, ["Hey!", "Run!"])
+            self.assertEqual(cached_seen, [(0, "Hey!"), (1, "Run!")])
+            self.assertEqual(len(stream_requests), 1)
+
+            gemini_seen: list[tuple[int, str]] = []
+            s_gemini = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-3-flash-preview",
+            )
+            res_g = translate_bubbles(
+                ["よっ", "行くぞ"],
+                s_gemini,
+                on_bubble=lambda i, t: gemini_seen.append((i, t)),
+            )
+            self.assertEqual(res_g, ["Yo!", "Go!"])
+            self.assertEqual(gemini_seen, [(0, "Yo!"), (1, "Go!")])
+            self.assertIn("streamGenerateContent?alt=sse", stream_requests[1][1])
+
+            # Mid-stream cancellation must stop early and not populate translation cache
+            cancel_flag = {"stop": False}
+            cancelled_seen: list[tuple[int, str]] = []
+
+            def on_b_cancel(i: int, t: str) -> None:
+                cancelled_seen.append((i, t))
+                cancel_flag["stop"] = True
+
+            res_cancel = translate_bubbles(
+                ["A", "B"],
+                s_gemini,
+                on_bubble=on_b_cancel,
+                should_cancel=lambda: cancel_flag["stop"],
+            )
+            self.assertEqual(cancelled_seen, [(0, "Yo!")])
+            self.assertEqual(res_cancel, ["Yo!", ""])
+            # Subsequent uncancelled call must still hit stream rather than incomplete cache
+            res_uncancelled = translate_bubbles(
+                ["A", "B"],
+                s_gemini,
+                on_bubble=lambda _i, _t: None,
+            )
+            self.assertEqual(res_uncancelled, ["Yo!", "Go!"])
+            self.assertEqual(len(stream_requests), 4)
 
 
 class TestSettingsAndWindow(unittest.TestCase):
@@ -657,6 +815,89 @@ class TestPageCache(unittest.TestCase):
                     self.assertIn("Page 1/2 ready", emitted[0][1])
                     self.assertEqual([i.text for i in emitted[1][0]], ["Right page!", "Left page!"])
                     self.assertIn("2 pages", emitted[1][1])
+                finally:
+                    win.close()
+
+    def test_window_streams_individual_bubbles_and_cancels_stale_run(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    img = Image.new("RGB", (800, 600), (245, 245, 245))
+                    b0 = DetectedBubble(0, 500, 100, 120, 80, 0.95, "おはよう", (255, 255, 255), (0, 0, 0))
+                    b1 = DetectedBubble(1, 200, 100, 120, 80, 0.95, "行こう", (255, 255, 255), (0, 0, 0))
+
+                    def fake_detect(_img, _origin, confidence=0.3, split_spread=True, on_page_ready=None):
+                        if on_page_ready is not None:
+                            on_page_ready(0, 1, [b0, b1])
+                        return [b0, b1]
+
+                    emitted = []
+                    win.bubbles_ready.connect(lambda items, msg: emitted.append(([i.text for i in items], msg)))
+
+                    def fake_stream_translate(_jp_list, _settings, on_bubble=None, should_cancel=None):
+                        if on_bubble is not None:
+                            on_bubble(0, "Morning!")
+                            on_bubble(1, "Let's go!")
+                        return ["Morning!", "Let's go!"]
+
+                    import threading as _threading
+
+                    with patch("shiokaze.app.capture_screen", return_value=(img, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", side_effect=fake_detect
+                    ), patch("shiokaze.app.translate_bubbles", side_effect=fake_stream_translate):
+                        t = _threading.Thread(target=win._run_capture_and_translate)
+                        t.start()
+                        t.join(timeout=5.0)
+                        _app.processEvents()
+
+                    self.assertEqual(len(emitted), 3)
+                    self.assertEqual(emitted[0][0], ["Morning!"])
+                    self.assertIn("Translating 1/2", emitted[0][1])
+                    self.assertEqual(emitted[1][0], ["Morning!", "Let's go!"])
+                    self.assertIn("Translating 2/2", emitted[1][1])
+                    self.assertEqual(emitted[2][0], ["Morning!", "Let's go!"])
+                    self.assertIn("Translated 2 bubbles", emitted[2][1])
+
+                    # Simulate page turn bumping _active_run_id mid-stream -> no stale cache or overlay write
+                    emitted.clear()
+                    win.page_cache.clear()
+
+                    def fake_cancelled_stream(_jp_list, _settings, on_bubble=None, should_cancel=None):
+                        if on_bubble is not None:
+                            on_bubble(0, "Stale!")
+                        win._active_run_id += 1
+                        self.assertTrue(should_cancel())
+                        if on_bubble is not None:
+                            on_bubble(1, "Ignored!")
+                        return ["Stale!", ""]
+
+                    run_id = win._active_run_id
+                    with patch("shiokaze.app.capture_screen", return_value=(img, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", side_effect=fake_detect
+                    ), patch("shiokaze.app.translate_bubbles", side_effect=fake_cancelled_stream):
+                        t2 = _threading.Thread(target=win._run_capture_and_translate, args=(run_id,))
+                        t2.start()
+                        t2.join(timeout=5.0)
+                        _app.processEvents()
+
+                    # Stale-overlay clear + first bubble before run_id bump were emitted;
+                    # post-bump bubble and PageCache were skipped.
+                    self.assertEqual(
+                        emitted,
+                        [
+                            ([], "Detecting pages & speech bubbles..."),
+                            (["Stale!"], "Translating 1/2 bubbles..."),
+                        ],
+                    )
+                    self.assertEqual(len(win.page_cache._entries), 0)
                 finally:
                     win.close()
 

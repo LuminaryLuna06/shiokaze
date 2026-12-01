@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shiokaze"
-version = "0.3.1"
+version = "0.4.0"
 description = "Shiokaze — Live macOS Japanese-to-English manga speech-bubble translator using YOLO, manga-ocr, and Claude/Gemini."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
