@@ -51,7 +51,7 @@ from .overlay import BubbleOverlay, BubbleOverlayItem, load_preferred_font_famil
 from .page_cache import PageCache
 from .pipeline import BubblePipeline
 from .region_picker import RegionPicker
-from .translator import translate_bubbles
+from .translator import supports_temperature, translate_bubbles
 
 CLAUDE_MODELS = [
     "claude-sonnet-4-6",
@@ -60,11 +60,14 @@ CLAUDE_MODELS = [
     "claude-sonnet-5-5",
 ]
 GEMINI_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
     "gemini-2.5-flash",
     "gemini-2.5-pro",
     "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
 ]
 THINKING_EFFORTS = [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Max", "max")]
 
@@ -555,7 +558,7 @@ class ShiokazeWindow(QWidget):
 
         self.model_combo = _ChevronComboBox()
         self.model_combo.setEditable(True)
-        self.model_combo.currentTextChanged.connect(self._save_settings_from_ui)
+        self.model_combo.currentTextChanged.connect(self._on_model_changed)
 
         grid.addWidget(self.provider_combo, 1, 0)
         grid.addWidget(self.model_combo, 1, 1)
@@ -799,17 +802,35 @@ class ShiokazeWindow(QWidget):
 
     def _sync_param_controls(self) -> None:
         thinking_on = self.thinking_check.isChecked()
+        provider = self.provider_combo.currentData() or self.settings.provider
+        model = self.model_combo.currentText()
+        temp_allowed = supports_temperature(provider, model)
         self.thinking_effort_combo.setEnabled(thinking_on)
-        if thinking_on:
+        if thinking_on or not temp_allowed:
             if self.temperature_check.isChecked():
                 self.temperature_check.blockSignals(True)
                 self.temperature_check.setChecked(False)
                 self.temperature_check.blockSignals(False)
             self.temperature_check.setEnabled(False)
             self.temperature_spin.setEnabled(False)
+            if not temp_allowed:
+                self.temperature_check.setToolTip(
+                    "Not supported by this model (sampling is managed automatically)"
+                )
+            else:
+                self.temperature_check.setToolTip(
+                    "Custom temperature (only available when Thinking is off)"
+                )
         else:
             self.temperature_check.setEnabled(True)
             self.temperature_spin.setEnabled(self.temperature_check.isChecked())
+            self.temperature_check.setToolTip(
+                "Custom temperature (only available when Thinking is off)"
+            )
+
+    def _on_model_changed(self) -> None:
+        self._sync_param_controls()
+        self._save_settings_from_ui()
 
     def _on_thinking_toggled(self, _checked: bool) -> None:
         self._sync_param_controls()
@@ -950,7 +971,11 @@ class ShiokazeWindow(QWidget):
         thinking_effort = self.settings.thinking_effort if thinking_on else "off"
         temp = (
             round(float(self.settings.temperature), 2)
-            if (self.settings.temperature_enabled and not thinking_on)
+            if (
+                self.settings.temperature_enabled
+                and not thinking_on
+                and supports_temperature(provider, model)
+            )
             else None
         )
         return (

@@ -299,6 +299,48 @@ class TestTranslator(unittest.TestCase):
             translate_bubbles(["テスト"], s9)
             self.assertNotIn("thinkingConfig", captured_calls[-1][1]["generationConfig"])
 
+            # 8. Gemini 4 Hydrogen: uses xhigh for "max", "low" when thinking OFF (never minimal), omits temperature
+            s10 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-4-hydrogen",
+                thinking_enabled=True,
+                thinking_effort="max",
+                temperature_enabled=True,
+                temperature=0.5,
+            )
+            translate_bubbles(["テスト"], s10)
+            cfg10 = captured_calls[-1][1]["generationConfig"]
+            self.assertEqual(cfg10["thinkingConfig"], {"thinkingLevel": "xhigh"})
+            self.assertNotIn("temperature", cfg10)
+
+            s11 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-4-hydrogen",
+                thinking_enabled=False,
+                temperature_enabled=True,
+                temperature=0.5,
+            )
+            translate_bubbles(["テスト"], s11)
+            cfg11 = captured_calls[-1][1]["generationConfig"]
+            self.assertEqual(cfg11["thinkingConfig"], {"thinkingLevel": "low"})
+            self.assertNotIn("temperature", cfg11)
+
+            # 9. Gemini 3.8 Flash: supports minimal when OFF + temperature
+            s12 = Settings(
+                provider="gemini",
+                gemini_api_key="gm-test",
+                gemini_model="gemini-3.8-flash",
+                thinking_enabled=False,
+                temperature_enabled=True,
+                temperature=0.7,
+            )
+            translate_bubbles(["テスト"], s12)
+            cfg12 = captured_calls[-1][1]["generationConfig"]
+            self.assertEqual(cfg12["thinkingConfig"], {"thinkingLevel": "minimal"})
+            self.assertEqual(cfg12["temperature"], 0.7)
+
 
 class TestSettingsAndWindow(unittest.TestCase):
     def test_settings_round_trip_context_and_always_on_top(self) -> None:
@@ -385,6 +427,13 @@ class TestSettingsAndWindow(unittest.TestCase):
                     gemini_idx = win.provider_combo.findData("gemini")
                     win.provider_combo.setCurrentIndex(gemini_idx)
                     self.assertEqual(win.temperature_spin.maximum(), 2.0)
+
+                    # Gemini 3.8 Flash allows temperature when thinking is off; Gemini 4 Hydrogen disables it
+                    win.model_combo.setCurrentText("gemini-3.8-flash")
+                    self.assertTrue(win.temperature_check.isEnabled())
+                    win.model_combo.setCurrentText("gemini-4-hydrogen")
+                    self.assertFalse(win.temperature_check.isEnabled())
+                    self.assertFalse(win.temperature_spin.isEnabled())
 
                     self.assertTrue(win.split_spread_check.isChecked())
                     win.split_spread_check.setChecked(False)
@@ -699,6 +748,79 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertGreater(bubbles[0].x, 100)
         self.assertGreater(bubbles[0].y, 50)
         self.assertEqual(bubbles[0].fg_rgb, (20, 20, 20))
+
+    def test_batched_ocr_area_sorted_and_order_restored(self) -> None:
+        import torch
+
+        pipe = BubblePipeline()
+        pipe._processor = object()
+        pipe._detector = object()
+
+        seen_batch_sizes: list[int] = []
+        seen_crop_widths: list[int] = []
+
+        class FakePixelBatch:
+            def __init__(self, widths: list[int]) -> None:
+                self.pixel_values = torch.tensor([[float(w)] for w in widths], dtype=torch.float32)
+
+        class FakeProcessor:
+            def __call__(self, batch_crops, return_tensors="pt"):
+                widths = [c.width for c in batch_crops]
+                seen_batch_sizes.append(len(batch_crops))
+                seen_crop_widths.extend(widths)
+                return FakePixelBatch(widths)
+
+        class FakeModel:
+            device = torch.device("cpu")
+            dtype = torch.float32
+
+            def generate(self, pixel_values, max_length=300):
+                self.last_max_length = max_length
+                return pixel_values.to(torch.int64)
+
+        class FakeTokenizer:
+            def batch_decode(self, ids, skip_special_tokens=True):
+                # Emit Japanese text tagged with crop width (except width==108 -> non-JP noise)
+                out = []
+                for row in ids.tolist():
+                    w = row[0]
+                    out.append("123" if w == 108 else f"あ{w}")
+                return out
+
+        class FakeOcr:
+            processor = FakeProcessor()
+            model = FakeModel()
+            tokenizer = FakeTokenizer()
+
+        pipe._ocr = FakeOcr()
+
+        # 18 candidates spanning areas 400..10000 (width 100..200) -> splits into batches [16, 2]
+        img = Image.new("RGB", (600, 600), (255, 255, 255))
+        img_np = np.asarray(img)
+        candidates = []
+        for idx in range(18):
+            # Reverse order sizes so sorting by area actually reorders them
+            size = 200 - idx * 5  # 200, 195, ..., 115 (100+8 padding => widths 208..123; idx=17 -> 115)
+            box = (10, 10, 10 + size, 10 + size)
+            candidates.append((0.9, "text_bubble", box))
+        # Replace one candidate with box width 100 (+8px pad = 108) to verify non-JP filtering
+        candidates[0] = (0.9, "text_bubble", (10, 10, 110, 110))
+
+        bubbles = pipe.ocr_candidates(
+            img,
+            img_np,
+            origin=(0, 0),
+            bubble_containers=[],
+            candidates=candidates,
+        )
+
+        self.assertEqual(seen_batch_sizes, [16, 2])
+        self.assertEqual(seen_crop_widths, sorted(seen_crop_widths))
+        self.assertEqual(pipe._ocr.model.last_max_length, 300)
+        # Candidate 0 (width 100 -> crop width 108) was filtered as non-JP, leaving 17 bubbles
+        self.assertEqual(len(bubbles), 17)
+        self.assertTrue(all(b.jp_text.startswith("あ") for b in bubbles))
+        self.assertNotIn("あ108", [b.jp_text for b in bubbles])
 
 
 if __name__ == "__main__":

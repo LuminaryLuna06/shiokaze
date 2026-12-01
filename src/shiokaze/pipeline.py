@@ -15,6 +15,8 @@ from .config import resolve_detector_model_id, resolve_manga_ocr_path
 
 # Require at least one Japanese character (Hiragana, Katakana, Kanji)
 _JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+_OCR_BATCH_SIZE = 16
+_OCR_MAX_LENGTH = 300
 
 
 @dataclass
@@ -500,6 +502,61 @@ class BubblePipeline:
 
         return bubble_containers, kept_candidates
 
+    def _prepare_ocr_crop(self, crop: Image.Image) -> Image.Image:
+        """Upsample small crops to keep glyph edges crisp and match manga-ocr grayscale input."""
+        min_side = min(crop.size)
+        if min_side < 96:
+            scale = 96.0 / max(1, min_side)
+            crop = crop.resize(
+                (max(1, int(crop.width * scale)), max(1, int(crop.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        return crop.convert("L").convert("RGB")
+
+    def _run_ocr_batches(
+        self,
+        crops: list[Image.Image],
+        areas: list[int],
+        batch_size: int = _OCR_BATCH_SIZE,
+    ) -> list[str]:
+        """Run area-sorted batched manga-ocr inference and restore the original crop order."""
+        if not crops:
+            return []
+        assert self._ocr is not None
+
+        # Group similarly sized text blocks so short lines don't pad behind long narration boxes
+        order = sorted(range(len(crops)), key=lambda i: areas[i])
+        texts = [""] * len(crops)
+
+        has_batched_api = all(
+            hasattr(self._ocr, attr) for attr in ("processor", "model", "tokenizer")
+        )
+        if not has_batched_api:
+            for idx in order:
+                texts[idx] = (self._ocr(crops[idx]) or "").strip()
+            return texts
+
+        from manga_ocr.ocr import post_process
+
+        processor = self._ocr.processor
+        model = self._ocr.model
+        tokenizer = self._ocr.tokenizer
+
+        for start in range(0, len(order), batch_size):
+            batch_indices = order[start : start + batch_size]
+            batch_crops = [crops[i] for i in batch_indices]
+            pixel_values = processor(batch_crops, return_tensors="pt").pixel_values.to(
+                device=model.device,
+                dtype=model.dtype,
+            )
+            with torch.inference_mode():
+                generated_ids = model.generate(pixel_values, max_length=_OCR_MAX_LENGTH)
+            decoded = tokenizer.batch_decode(generated_ids.cpu(), skip_special_tokens=True)
+            for orig_idx, raw_text in zip(batch_indices, decoded):
+                texts[orig_idx] = post_process(raw_text).strip()
+
+        return texts
+
     def ocr_candidates(
         self,
         image: Image.Image,
@@ -509,7 +566,7 @@ class BubblePipeline:
         candidates: list[tuple[float, str, tuple[int, int, int, int]]],
         panels: list[tuple[int, int, int, int]] | None = None,
     ) -> list[DetectedBubble]:
-        """Run manga-ocr and bubble contour extraction for a subset of detected text candidates."""
+        """Run batched manga-ocr and bubble contour extraction for detected text candidates."""
         self.ensure_loaded()
         assert self._ocr is not None
         if not candidates:
@@ -517,27 +574,22 @@ class BubblePipeline:
 
         ox, oy = origin
         img_w, img_h = image.size
-        ocr_items: list[tuple[float, str, tuple[int, int, int, int], str]] = []
+        crops: list[Image.Image] = []
+        areas: list[int] = []
 
-        for score, cls_name, (x1, y1, x2, y2) in candidates:
+        for _score, _cls_name, (x1, y1, x2, y2) in candidates:
             ocr_x1, ocr_y1 = max(0, x1 - 4), max(0, y1 - 4)
             ocr_x2, ocr_y2 = min(img_w, x2 + 4), min(img_h, y2 + 4)
             crop = image.crop((ocr_x1, ocr_y1, ocr_x2, ocr_y2))
-            min_side = min(crop.size)
-            if min_side < 96:
-                scale = 96.0 / max(1, min_side)
-                crop_for_ocr = crop.resize(
-                    (max(1, int(crop.width * scale)), max(1, int(crop.height * scale))),
-                    Image.Resampling.LANCZOS,
-                )
-            else:
-                crop_for_ocr = crop
+            crops.append(self._prepare_ocr_crop(crop))
+            areas.append(max(1, (x2 - x1) * (y2 - y1)))
 
-            jp_text = (self._ocr(crop_for_ocr) or "").strip()
+        jp_texts = self._run_ocr_batches(crops, areas)
+        ocr_items: list[tuple[float, str, tuple[int, int, int, int], str]] = []
+        for (score, cls_name, box), jp_text in zip(candidates, jp_texts):
             if not jp_text or not _JP_CHAR_RE.search(jp_text):
                 continue
-
-            ocr_items.append((score, cls_name, (x1, y1, x2, y2), jp_text))
+            ocr_items.append((score, cls_name, box, jp_text))
 
         all_valid_boxes = [item[2] for item in ocr_items]
         bubbles: list[DetectedBubble] = []

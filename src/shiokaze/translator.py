@@ -119,8 +119,16 @@ def _claude_thinking_payload(model: str, effort: str) -> tuple[dict, dict, int]:
     return {"type": "adaptive"}, {"effort": norm}, 4096
 
 
+def supports_temperature(provider: str, model: str) -> bool:
+    """Return True if the selected model accepts explicit `temperature` when thinking is off."""
+    m = (model or "").strip().lower()
+    if provider == "gemini" and "hydrogen" in m:
+        return False
+    return True
+
+
 def _gemini_thinking_config(model: str, thinking_enabled: bool, effort: str) -> tuple[dict | None, int]:
-    """Return `(thinkingConfig, maxOutputTokens)` appropriate for Gemini 2.5 vs 3+/4+ vs legacy."""
+    """Return `(thinkingConfig, maxOutputTokens)` appropriate for Gemini 2.5 vs 3 vs 4 vs legacy."""
     m = model.strip().lower()
     norm = _normalize_effort(effort)
 
@@ -138,14 +146,21 @@ def _gemini_thinking_config(model: str, thinking_enabled: bool, effort: str) -> 
             return {"thinkingBudget": 0}, 2048
         return None, 2048
 
-    # Gemini 3 / 4+ uses `thinkingLevel`
+    # Gemini 4 family uses `thinkingLevel` (`low`/`medium`/`high`/`xhigh`; `minimal` is rejected)
+    if "gemini-4" in m:
+        if thinking_enabled:
+            if norm == "max":
+                level = "high" if "carbon" in m else "xhigh"
+            elif norm == "xhigh" and "carbon" in m:
+                level = "high"
+            else:
+                level = norm
+            return {"thinkingLevel": level}, 4096
+        return {"thinkingLevel": "low"}, 2048
+
+    # Gemini 3 family uses `thinkingLevel` (`minimal` supported on Flash)
     if thinking_enabled:
-        if norm == "max":
-            level = "xhigh" if "gemini-4" in m else "high"
-        elif norm == "xhigh" and "gemini-4" not in m:
-            level = "high"
-        else:
-            level = norm
+        level = "high" if norm in ("xhigh", "max") else norm
         return {"thinkingLevel": level}, 4096
 
     if "flash" in m:
@@ -234,7 +249,7 @@ def _translate_gemini(
     }
     if thinking_cfg is not None:
         gen_cfg["thinkingConfig"] = thinking_cfg
-    if not thinking_enabled and temperature is not None:
+    if not thinking_enabled and temperature is not None and supports_temperature("gemini", model_id):
         gen_cfg["temperature"] = round(max(0.0, min(2.0, float(temperature))), 2)
 
     body = {
@@ -281,7 +296,11 @@ def translate_bubbles(jp_texts: list[str], settings: Settings) -> list[str]:
     thinking_effort = _normalize_effort(settings.thinking_effort) if thinking_enabled else "off"
     effective_temp = (
         round(float(settings.temperature), 2)
-        if (settings.temperature_enabled and not thinking_enabled)
+        if (
+            settings.temperature_enabled
+            and not thinking_enabled
+            and supports_temperature(provider, model)
+        )
         else None
     )
 
