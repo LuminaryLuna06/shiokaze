@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 import inspect
@@ -9,20 +10,11 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QPointF, Qt, QTimer, Signal
-from PySide6.QtGui import (
-    QAction,
-    QColor,
-    QIcon,
-    QLinearGradient,
-    QPainter,
-    QPen,
-    QPixmap,
-)
+from PySide6.QtCore import QLocale, Qt, QTimer, Signal
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
@@ -52,6 +44,7 @@ from .overlay import BubbleOverlay, BubbleOverlayItem, load_preferred_font_famil
 from .page_cache import PageCache
 from .pipeline import BubblePipeline
 from .region_picker import RegionPicker
+from .styles import APP_STYLESHEET, ChevronComboBox, make_tray_icon
 from .translator import (
     fetch_llamacpp_models,
     normalize_llamacpp_base_url,
@@ -78,56 +71,14 @@ GEMINI_MODELS = [
 THINKING_EFFORTS = [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Max", "max")]
 
 
-def _make_tray_icon() -> QIcon:
-    pix = QPixmap(64, 64)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    grad = QLinearGradient(6, 6, 58, 58)
-    grad.setColorAt(0.0, QColor(56, 189, 248))
-    grad.setColorAt(1.0, QColor(2, 132, 199))
-    p.setBrush(grad)
-    p.setPen(Qt.NoPen)
-    p.drawRoundedRect(6, 6, 52, 52, 16, 16)
-    p.setPen(QColor(255, 255, 255))
-    f = p.font()
-    f.setPointSize(28)
-    f.setBold(True)
-    p.setFont(f)
-    p.drawText(pix.rect(), Qt.AlignCenter, "S")
-    p.end()
-    return QIcon(pix)
-
-
-class _ChevronComboBox(QComboBox):
-    """QComboBox with a crisp Retina-safe downward chevron indicator."""
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        color = QColor("#64748b") if self.isEnabled() else QColor("#94a3b8")
-        pen = QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        p.setPen(pen)
-        cx = self.width() - 14.0
-        cy = self.height() * 0.5
-        p.drawPolyline(
-            [
-                QPointF(cx - 3.5, cy - 1.5),
-                QPointF(cx, cy + 2.0),
-                QPointF(cx + 3.5, cy - 1.5),
-            ]
-        )
-        p.end()
-
-
 class ShiokazeWindow(QWidget):
-    """Main control panel and coordinator for capture -> YOLO/OCR -> LLM -> bubble overlay."""
+    """Main control panel and coordinator for capture -> detector/OCR -> LLM -> bubble overlay."""
 
     status_updated = Signal(str)
     bubbles_ready = Signal(list, str)
     busy_changed = Signal(bool)
     llamacpp_models_ready = Signal(list)
+    history_count_changed = Signal(int)
 
     def __init__(self) -> None:
         super().__init__()
@@ -151,6 +102,11 @@ class ShiokazeWindow(QWidget):
         self._last_gray = None
         self._pending_settle = False
         self._active_run_id = 0
+        self._fetch_user_initiated = False
+        self._fetch_target_url = ""
+        self._dialogue_history: deque[tuple[str, str]] = deque(maxlen=12)
+        self._history_lock = threading.Lock()
+        self._history_epoch = 0
         self.page_cache = PageCache(max_entries=64)
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(self.settings.live_interval_ms)
@@ -173,244 +129,22 @@ class ShiokazeWindow(QWidget):
         self.bubbles_ready.connect(self._apply_bubbles)
         self.busy_changed.connect(self._set_busy_ui)
         self.llamacpp_models_ready.connect(self._on_llamacpp_models_ready)
+        self.history_count_changed.connect(self._update_history_button)
 
         self._build_ui()
         self._build_tray()
         self._sync_ui_from_settings()
         self.hotkeys.start()
 
-        # Preload YOLO + manga-ocr in background so first capture is fast
+        # Preload RT-DETR + YOLO26s + manga-ocr in background so first capture is fast
         threading.Thread(target=self._warmup_pipeline, daemon=True).start()
 
     def _build_ui(self) -> None:
         self.setWindowTitle(f"Shiokaze v{__version__}")
         self.setMinimumWidth(468)
+        self.resize(468, 100)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.settings.always_on_top)
-        self.setStyleSheet(
-            """
-            QWidget {
-                background-color: #f7fafd;
-                color: #0f172a;
-                font-size: 13px;
-            }
-            QLabel {
-                background-color: transparent;
-                color: #0f172a;
-            }
-            QLabel#brandTitle {
-                font-size: 16px;
-                font-weight: 700;
-                color: #0f172a;
-            }
-            QLabel#brandKanji {
-                font-size: 13px;
-                font-weight: 500;
-                color: #64748b;
-            }
-            QLabel#versionPill {
-                background-color: #e0f2fe;
-                color: #0369a1;
-                border: 1px solid #bae6fd;
-                border-radius: 9px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QLabel#fieldLabel {
-                font-size: 12px;
-                font-weight: 600;
-                color: #475569;
-            }
-            QLabel#hintLabel {
-                font-size: 11px;
-                color: #64748b;
-            }
-            QLabel#regionChip {
-                background-color: #f1f5f9;
-                color: #334155;
-                border: 1px solid #e2e8f0;
-                border-radius: 7px;
-                padding: 5px 10px;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            QFrame#panelCard {
-                background-color: #ffffff;
-                border: 1px solid #e2eaf2;
-                border-radius: 10px;
-            }
-            QFrame#hairline {
-                background-color: #e2eaf2;
-                border: none;
-                max-height: 1px;
-                min-height: 1px;
-            }
-            QFrame#statusBar {
-                background-color: #ffffff;
-                border: 1px solid #e2eaf2;
-                border-radius: 8px;
-            }
-            QLabel#statusDot {
-                background-color: #0ea5e9;
-                border-radius: 4px;
-                min-width: 8px;
-                max-width: 8px;
-                min-height: 8px;
-                max-height: 8px;
-            }
-            QLineEdit, QComboBox, QPlainTextEdit, QSpinBox, QDoubleSpinBox {
-                background-color: #f8fafc;
-                border: 1px solid #dbe4ee;
-                border-radius: 7px;
-                padding: 6px 9px;
-                color: #0f172a;
-                selection-background-color: #bae6fd;
-                selection-color: #0f172a;
-            }
-            QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus,
-            QSpinBox:focus, QDoubleSpinBox:focus {
-                background-color: #ffffff;
-                border: 1.5px solid #0284c7;
-            }
-            QComboBox:disabled, QDoubleSpinBox:disabled {
-                background-color: #f1f5f9;
-                color: #94a3b8;
-                border-color: #e2e8f0;
-            }
-            QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-                width: 0px;
-                border: none;
-            }
-            QDoubleSpinBox QLineEdit {
-                background-color: transparent;
-                border: none;
-                padding: 0px;
-                color: #0f172a;
-            }
-            QDoubleSpinBox QLineEdit:disabled {
-                background-color: transparent;
-                color: #94a3b8;
-            }
-            QCheckBox:disabled {
-                color: #94a3b8;
-            }
-            QScrollBar:vertical {
-                background: transparent;
-                width: 6px;
-                margin: 4px 2px 4px 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: #cbd5e1;
-                border-radius: 3px;
-                min-height: 20px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #94a3b8;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                height: 0px;
-                background: none;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 24px;
-            }
-            QComboBox::down-arrow {
-                image: none;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #ffffff;
-                color: #0f172a;
-                border: 1px solid #cbd5e1;
-                border-radius: 6px;
-                selection-background-color: #e0f2fe;
-                selection-color: #0f172a;
-                padding: 3px;
-            }
-            QCheckBox {
-                background-color: transparent;
-                color: #1e293b;
-                font-size: 12.5px;
-                font-weight: 500;
-                spacing: 7px;
-            }
-            QPushButton {
-                background-color: #ffffff;
-                border: 1px solid #d5dfe9;
-                border-radius: 8px;
-                padding: 7px 12px;
-                font-weight: 600;
-                color: #0f172a;
-            }
-            QPushButton:hover {
-                background-color: #f0f9ff;
-                border-color: #7dd3fc;
-            }
-            QPushButton:pressed {
-                background-color: #e0f2fe;
-                border-color: #38bdf8;
-            }
-            QPushButton:disabled {
-                background-color: #f1f5f9;
-                color: #94a3b8;
-                border-color: #e2e8f0;
-            }
-            QPushButton#primary {
-                background-color: #0284c7;
-                border: 1px solid #0369a1;
-                color: #ffffff;
-                padding: 9px 14px;
-                font-size: 13.5px;
-            }
-            QPushButton#primary:hover {
-                background-color: #0369a1;
-                border-color: #075985;
-            }
-            QPushButton#primary:pressed {
-                background-color: #075985;
-            }
-            QPushButton#primary:disabled {
-                background-color: #7dd3fc;
-                border-color: #7dd3fc;
-                color: #f8fafc;
-            }
-            QPushButton#liveBtn {
-                padding: 9px 14px;
-                font-size: 13.5px;
-            }
-            QPushButton#liveOn {
-                background-color: #0d9488;
-                border: 1px solid #0f766e;
-                color: #ffffff;
-                padding: 9px 14px;
-                font-size: 13.5px;
-            }
-            QPushButton#liveOn:hover {
-                background-color: #0f766e;
-            }
-            QPushButton#liveOn:pressed {
-                background-color: #115e59;
-            }
-            QPushButton#ghostBtn {
-                background-color: #f1f5f9;
-                border: 1px solid #e2e8f0;
-                border-radius: 7px;
-                padding: 5px 10px;
-                font-size: 12px;
-                font-weight: 600;
-                color: #334155;
-            }
-            QPushButton#ghostBtn:hover {
-                background-color: #e0f2fe;
-                border-color: #bae6fd;
-                color: #0369a1;
-            }
-            QPushButton#ghostBtn:pressed {
-                background-color: #bae6fd;
-            }
-            """
-        )
+        self.setStyleSheet(APP_STYLESHEET)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -421,7 +155,7 @@ class ShiokazeWindow(QWidget):
         header.setSpacing(8)
 
         badge = QLabel()
-        badge.setPixmap(_make_tray_icon().pixmap(26, 26))
+        badge.setPixmap(make_tray_icon().pixmap(26, 26))
         badge.setFixedSize(26, 26)
         header.addWidget(badge)
 
@@ -472,7 +206,7 @@ class ShiokazeWindow(QWidget):
         actions.addWidget(self.live_btn, 1)
         root.addLayout(actions)
 
-        # Utility strip: capture area + overlay controls
+        # Utility strip: capture area + overlay/history controls
         utility = QHBoxLayout()
         utility.setSpacing(6)
         self.region_label = QLabel("Full Screen")
@@ -491,6 +225,13 @@ class ShiokazeWindow(QWidget):
         self.full_screen_btn.setToolTip("Reset capture area to Full Screen")
         self.full_screen_btn.clicked.connect(lambda: self._on_region_picked(None))
 
+        utility.addWidget(self.region_label, 1)
+        utility.addWidget(self.pick_region_btn)
+        utility.addWidget(self.full_screen_btn)
+        root.addLayout(utility)
+
+        overlay_row = QHBoxLayout()
+        overlay_row.setSpacing(6)
         self.hide_btn = QPushButton("Hide  ⌃⌥H")
         self.hide_btn.setObjectName("ghostBtn")
         self.hide_btn.setToolTip("Hide or show translated bubbles (Ctrl + Option + H)")
@@ -499,14 +240,20 @@ class ShiokazeWindow(QWidget):
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.setObjectName("ghostBtn")
         self.clear_btn.setToolTip("Clear translated bubbles from screen")
-        self.clear_btn.clicked.connect(self.overlay.clear_items)
+        self.clear_btn.clicked.connect(self.clear_overlay)
 
-        utility.addWidget(self.region_label, 1)
-        utility.addWidget(self.pick_region_btn)
-        utility.addWidget(self.full_screen_btn)
-        utility.addWidget(self.hide_btn)
-        utility.addWidget(self.clear_btn)
-        root.addLayout(utility)
+        self.reset_history_btn = QPushButton("Reset History")
+        self.reset_history_btn.setObjectName("ghostBtn")
+        self.reset_history_btn.setToolTip(
+            "Clear rolling dialogue history used for cross-page context"
+        )
+        self.reset_history_btn.clicked.connect(self.reset_dialogue_history)
+
+        overlay_row.addWidget(self.hide_btn, 1)
+        overlay_row.addWidget(self.clear_btn, 1)
+        overlay_row.addWidget(self.reset_history_btn, 1)
+        root.addLayout(overlay_row)
+        self._update_history_button(0)
 
         # Collapsible setup & context container
         self.setup_container = QWidget()
@@ -559,13 +306,13 @@ class ShiokazeWindow(QWidget):
         grid.addWidget(lbl_provider, 0, 0)
         grid.addWidget(lbl_model, 0, 1)
 
-        self.provider_combo = _ChevronComboBox()
+        self.provider_combo = ChevronComboBox()
         self.provider_combo.addItem("Claude (Anthropic)", "claude")
         self.provider_combo.addItem("Gemini (Google)", "gemini")
-        self.provider_combo.addItem("llama.cpp (Local)", "llamacpp")
+        self.provider_combo.addItem("llama.cpp (Server)", "llamacpp")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
 
-        self.model_combo = _ChevronComboBox()
+        self.model_combo = ChevronComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
 
@@ -588,7 +335,9 @@ class ShiokazeWindow(QWidget):
         self.fetch_models_btn = QPushButton("Fetch")
         self.fetch_models_btn.setObjectName("ghostBtn")
         self.fetch_models_btn.setToolTip("Fetch loaded models from /v1/models")
-        self.fetch_models_btn.clicked.connect(self._fetch_llamacpp_models_async)
+        self.fetch_models_btn.clicked.connect(
+            lambda: self._fetch_llamacpp_models_async(user_initiated=True)
+        )
         url_row.addWidget(self.server_url_input, 1)
         url_row.addWidget(self.fetch_models_btn)
         grid.addWidget(self.server_url_container, 3, 0, 1, 2)
@@ -620,7 +369,7 @@ class ShiokazeWindow(QWidget):
         self.thinking_check = QCheckBox("Thinking")
         self.thinking_check.setToolTip("Enable adaptive thinking / reasoning effort (disables Temperature)")
         self.thinking_check.toggled.connect(self._on_thinking_toggled)
-        self.thinking_effort_combo = _ChevronComboBox()
+        self.thinking_effort_combo = ChevronComboBox()
         for label, value in THINKING_EFFORTS:
             self.thinking_effort_combo.addItem(label, value)
         self.thinking_effort_combo.setFixedWidth(96)
@@ -635,6 +384,7 @@ class ShiokazeWindow(QWidget):
         self.temperature_check.setToolTip("Custom temperature (only available when Thinking is off)")
         self.temperature_check.toggled.connect(self._on_temperature_toggled)
         self.temperature_spin = QDoubleSpinBox()
+        self.temperature_spin.setLocale(QLocale.c())
         self.temperature_spin.setAlignment(Qt.AlignCenter)
         self.temperature_spin.setRange(0.0, 1.0)
         self.temperature_spin.setSingleStep(0.05)
@@ -659,7 +409,7 @@ class ShiokazeWindow(QWidget):
         eng_layout.addWidget(divider)
 
         options_row = QHBoxLayout()
-        options_row.setSpacing(14)
+        options_row.setSpacing(6)
         self.always_on_top_check = QCheckBox("Always on top")
         self.always_on_top_check.toggled.connect(self._on_always_on_top_toggled)
         self.hover_hide_check = QCheckBox("Hide on hover")
@@ -670,37 +420,45 @@ class ShiokazeWindow(QWidget):
         )
         self.split_spread_check.toggled.connect(self._on_split_spread_toggled)
         options_row.addWidget(self.always_on_top_check)
-        options_row.addWidget(self.hover_hide_check)
-        options_row.addWidget(self.split_spread_check)
         options_row.addStretch(1)
+        options_row.addWidget(self.hover_hide_check)
+        options_row.addStretch(1)
+        options_row.addWidget(self.split_spread_check)
         eng_layout.addLayout(options_row)
 
         setup_layout.addWidget(engine_card)
         root.addWidget(self.setup_container)
 
         # Status bar footer
-        status_frame = QFrame()
-        status_frame.setObjectName("statusBar")
-        status_row = QHBoxLayout(status_frame)
+        self.status_frame = QFrame()
+        self.status_frame.setObjectName("statusBar")
+        self.status_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        status_row = QHBoxLayout(self.status_frame)
         status_row.setSpacing(8)
-        status_row.setContentsMargins(10, 7, 10, 7)
+        status_row.setContentsMargins(10, 8, 10, 8)
 
         self.status_dot = QLabel()
         self.status_dot.setObjectName("statusDot")
         status_row.addWidget(self.status_dot)
 
-        self.status_label = QLabel(
-            f"Loading RT-DETR + manga-ocr on {self.pipeline.device.upper()}..."
+        init_status = (
+            f"Loading RT-DETR + YOLO26s + manga-ocr on {self.pipeline.device.upper()}..."
         )
+        self.status_label = QLabel(init_status)
         self.status_label.setWordWrap(True)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.status_label.setToolTip(init_status)
         self.status_label.setStyleSheet("color: #334155; font-size: 12px;")
         status_row.addWidget(self.status_label, 1)
 
-        root.addWidget(status_frame)
-        self.snapshot_btn.setFocus()
+        root.addWidget(self.status_frame, 0)
+        self.setFocus()
+        self._fit_window_height()
 
     def _build_tray(self) -> None:
-        self.tray = QSystemTrayIcon(_make_tray_icon(), self)
+        self.tray = QSystemTrayIcon(make_tray_icon(), self)
         menu = QMenu()
 
         act_snap = QAction("Translate Screen (Ctrl+Opt+Q)", self)
@@ -826,7 +584,7 @@ class ShiokazeWindow(QWidget):
             self.model_combo.addItems(CLAUDE_MODELS)
             self.model_combo.setCurrentText(self.settings.claude_model)
             self.lbl_key.setText("API key")
-            self.api_key_input.setPlaceholderText("Paste Anthropic or Gemini API key...")
+            self.api_key_input.setPlaceholderText("Paste Anthropic API key...")
             self.api_key_input.setText(self.settings.anthropic_api_key)
             self.temperature_spin.setRange(0.0, 1.0)
             self.temperature_spin.setToolTip("Sampling temperature 0.00 – 1.00 (scroll or arrow keys)")
@@ -834,7 +592,7 @@ class ShiokazeWindow(QWidget):
             self.model_combo.addItems(GEMINI_MODELS)
             self.model_combo.setCurrentText(self.settings.gemini_model)
             self.lbl_key.setText("API key")
-            self.api_key_input.setPlaceholderText("Paste Anthropic or Gemini API key...")
+            self.api_key_input.setPlaceholderText("Paste Gemini API key...")
             self.api_key_input.setText(self.settings.gemini_api_key)
             self.temperature_spin.setRange(0.0, 2.0)
             self.temperature_spin.setToolTip("Sampling temperature 0.00 – 2.00 (scroll or arrow keys)")
@@ -849,7 +607,7 @@ class ShiokazeWindow(QWidget):
             self.temperature_spin.setRange(0.0, 2.0)
             self.temperature_spin.setToolTip("Sampling temperature 0.00 – 2.00 (scroll or arrow keys)")
         self.model_combo.blockSignals(False)
-        self.adjustSize()
+        self._fit_window_height()
 
     def _sync_param_controls(self) -> None:
         thinking_on = self.thinking_check.isChecked()
@@ -902,9 +660,15 @@ class ShiokazeWindow(QWidget):
     def _on_server_url_changed(self) -> None:
         self._save_settings_from_ui()
 
-    def _fetch_llamacpp_models_async(self) -> None:
+    def _fetch_llamacpp_models_async(self, user_initiated: bool = False) -> None:
         base_url = self.server_url_input.text().strip() or DEFAULT_LLAMACPP_BASE_URL
         api_key = self.api_key_input.text().strip()
+        self._fetch_user_initiated = user_initiated
+        self._fetch_target_url = normalize_llamacpp_base_url(base_url) or base_url
+        self.fetch_models_btn.setEnabled(False)
+        self.fetch_models_btn.setText("Fetching...")
+        if user_initiated:
+            self._set_status("Fetching models from llama.cpp server...")
         threading.Thread(
             target=lambda: self.llamacpp_models_ready.emit(
                 fetch_llamacpp_models(base_url, api_key)
@@ -913,7 +677,15 @@ class ShiokazeWindow(QWidget):
         ).start()
 
     def _on_llamacpp_models_ready(self, models: list[str]) -> None:
-        if self.provider_combo.currentData() != "llamacpp" or not models:
+        self.fetch_models_btn.setEnabled(True)
+        self.fetch_models_btn.setText("Fetch")
+        if self.provider_combo.currentData() != "llamacpp":
+            return
+        if not models:
+            if self._fetch_user_initiated:
+                self._set_status(
+                    f"Error: Could not fetch models from {self._fetch_target_url}/v1/models."
+                )
             return
         current = self.model_combo.currentText().strip()
         self.model_combo.blockSignals(True)
@@ -927,6 +699,8 @@ class ShiokazeWindow(QWidget):
             self.settings.llamacpp_model = models[0]
             self.settings.save()
         self.model_combo.blockSignals(False)
+        if self._fetch_user_initiated:
+            self._set_status(f"Loaded {len(models)} model(s) from llama.cpp.")
 
     def _save_settings_from_ui(self) -> None:
         if self._context_save_timer.isActive():
@@ -938,7 +712,11 @@ class ShiokazeWindow(QWidget):
         url_text = self.server_url_input.text().strip()
         if url_text:
             self.settings.llamacpp_base_url = url_text
-        self.settings.translation_context = self.context_input.toPlainText().strip()
+        prev_context = self.settings.translation_context.strip()
+        new_context = self.context_input.toPlainText().strip()
+        if new_context != prev_context:
+            self._clear_dialogue_history()
+        self.settings.translation_context = new_context
         self.settings.thinking_enabled = self.thinking_check.isChecked()
         self.settings.thinking_effort = str(self.thinking_effort_combo.currentData() or "medium")
         self.settings.temperature_enabled = (
@@ -959,6 +737,10 @@ class ShiokazeWindow(QWidget):
         self.settings.save()
 
     def _on_region_picked(self, region) -> None:
+        prev_region = list(self.settings.region) if self.settings.region else None
+        next_region = list(region) if region else None
+        if next_region != prev_region:
+            self._clear_dialogue_history()
         self.settings.region = region
         self.settings.save()
         self._update_region_label()
@@ -966,10 +748,68 @@ class ShiokazeWindow(QWidget):
         if self._live_active:
             self.trigger_snapshot()
 
+    def _clear_dialogue_history(self) -> None:
+        with self._history_lock:
+            self._dialogue_history.clear()
+            self._history_epoch += 1
+            count = len(self._dialogue_history)
+        self.history_count_changed.emit(count)
+
+    def reset_dialogue_history(self) -> None:
+        """Clear rolling dialogue history used for cross-page translation context."""
+        self._clear_dialogue_history()
+        self._set_status("Dialogue history cleared.")
+
+    def clear_overlay(self) -> None:
+        """Clear translated overlay bubbles and report status."""
+        self.overlay.clear_items()
+        self._set_status("Overlay cleared.")
+
+    def _update_history_button(self, count: int) -> None:
+        self.reset_history_btn.setText(
+            f"Reset History ({count})" if count > 0 else "Reset History"
+        )
+        self.reset_history_btn.setEnabled(count > 0)
+
+    def _snapshot_dialogue_history(self) -> tuple[list[tuple[str, str]], int]:
+        with self._history_lock:
+            return list(self._dialogue_history), self._history_epoch
+
+    def _append_dialogue_history(
+        self,
+        pairs: list[tuple[str, str]],
+        expected_epoch: int,
+    ) -> None:
+        if not pairs:
+            return
+        with self._history_lock:
+            if self._history_epoch != expected_epoch:
+                return
+            self._dialogue_history.extend(pairs)
+            count = len(self._dialogue_history)
+        self.history_count_changed.emit(count)
+
+    def _fit_window_height(self) -> None:
+        target_w = self.width() if self.isVisible() else self.minimumWidth()
+        target_w = max(target_w, self.minimumWidth())
+        avail_w = max(200, target_w - 66)
+        label_h = max(18, self.status_label.heightForWidth(avail_w) + 2)
+        self.status_label.setFixedHeight(label_h)
+        self.status_frame.setFixedHeight(label_h + 16)
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+            h = layout.sizeHint().height()
+        else:
+            h = self.sizeHint().height()
+        if h > 0:
+            self.resize(target_w, h)
+
     def _on_compact_toggled(self, compact: bool) -> None:
         self.setup_container.setVisible(not compact)
         self.setup_toggle_btn.setText("Expand" if compact else "Compact")
-        self.adjustSize()
+        self._fit_window_height()
 
     def _on_toggle_key_visibility(self, visible: bool) -> None:
         self.api_key_input.setEchoMode(
@@ -979,10 +819,12 @@ class ShiokazeWindow(QWidget):
 
     def _update_region_label(self) -> None:
         r = self.settings.region
-        if r and len(r) == 4:
+        has_region = bool(r and len(r) == 4)
+        if has_region:
             self.region_label.setText(f"Area: {r[2]}×{r[3]} ({r[0]}, {r[1]})")
         else:
             self.region_label.setText("Area: Full Screen")
+        self.full_screen_btn.setEnabled(has_region)
 
     def _warmup_pipeline(self) -> None:
         try:
@@ -995,6 +837,7 @@ class ShiokazeWindow(QWidget):
 
     def _set_status(self, text: str) -> None:
         self.status_label.setText(text)
+        self.status_label.setToolTip(text)
         lower = text.lower()
         if lower.startswith("error:") or "error" in lower or "disabled" in lower:
             dot_color = "#dc2626"
@@ -1004,6 +847,7 @@ class ShiokazeWindow(QWidget):
             or "cache" in lower
             or "ready" in lower
             or "translated" in lower
+            or "loaded" in lower
         ):
             dot_color = (
                 "#0d9488" if ("live" in lower or "cache" in lower) else "#0ea5e9"
@@ -1017,9 +861,11 @@ class ShiokazeWindow(QWidget):
             "min-width: 8px; max-width: 8px; min-height: 8px; max-height: 8px;"
         )
         self.status_label.setStyleSheet(f"color: {text_color}; font-size: 12px;")
+        self._fit_window_height()
 
     def _set_busy_ui(self, busy: bool) -> None:
         self.snapshot_btn.setEnabled(not busy)
+        self.snapshot_btn.setText("Translating..." if busy else "Translate Screen  ⌃⌥Q")
 
     def _apply_bubbles(self, items: list[BubbleOverlayItem], status: str) -> None:
         self.overlay.set_items(items)
@@ -1147,25 +993,26 @@ class ShiokazeWindow(QWidget):
         settings: Settings,
         on_bubble=None,
         should_cancel=None,
+        history=None,
     ) -> list[str]:
-        """Invoke `translate_bubbles`, passing streaming callbacks when supported."""
+        """Invoke `translate_bubbles`, passing streaming callbacks and history when supported."""
         target = getattr(translate_bubbles, "side_effect", None)
         fn = target if callable(target) else translate_bubbles
         try:
             params = inspect.signature(fn).parameters
         except (TypeError, ValueError):
             params = {}
-        supports_stream = "on_bubble" in params or any(
+        has_varkw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
-        if supports_stream:
-            return translate_bubbles(
-                jp_texts,
-                settings,
-                on_bubble=on_bubble,
-                should_cancel=should_cancel,
-            )
-        return translate_bubbles(jp_texts, settings)
+        kwargs: dict = {}
+        if "on_bubble" in params or has_varkw:
+            kwargs["on_bubble"] = on_bubble
+        if "should_cancel" in params or has_varkw:
+            kwargs["should_cancel"] = should_cancel
+        if "history" in params or has_varkw:
+            kwargs["history"] = history
+        return translate_bubbles(jp_texts, settings, **kwargs)
 
     def trigger_snapshot(self) -> None:
         if self._busy:
@@ -1213,9 +1060,49 @@ class ShiokazeWindow(QWidget):
                 "llamacpp": "llama.cpp",
             }.get(self.settings.provider, self.settings.provider)
             settings_snapshot = replace(self.settings)
+            base_history, history_epoch = self._snapshot_dialogue_history()
             page_jobs: list[tuple[int, int, list, Future]] = []
+            page_jp_cache: dict[int, list[str]] = {}
+            page_futures: dict[int, Future] = {}
             items_lock = threading.Lock()
             page_slots: dict[int, list[BubbleOverlayItem | None]] = {}
+
+            def _history_for_page(page_idx: int) -> list[tuple[str, str]]:
+                history = list(base_history)
+                if page_idx <= 0:
+                    return history
+                for prev_idx in range(page_idx):
+                    prev_jps = page_jp_cache.get(prev_idx, [])
+                    prev_fut = page_futures.get(prev_idx)
+                    if (
+                        prev_fut is not None
+                        and prev_fut.done()
+                        and not prev_fut.cancelled()
+                        and prev_fut.exception() is None
+                    ):
+                        prev_ens = prev_fut.result()
+                        if len(prev_ens) == len(prev_jps):
+                            history.extend(
+                                (jp.strip(), (en or "").strip())
+                                for jp, en in zip(prev_jps, prev_ens)
+                                if jp.strip()
+                            )
+                            continue
+                    history.extend(
+                        (jp.strip(), "") for jp in prev_jps[-4:] if jp.strip()
+                    )
+                return history[-12:]
+
+            def _translate_page(p_idx: int, p_bubbles: list) -> list[str]:
+                return self._call_translate_bubbles(
+                    [b.jp_text for b in p_bubbles],
+                    settings_snapshot,
+                    on_bubble=lambda b_idx, en_text, pi=p_idx, pb=p_bubbles: emit_streamed_bubble(
+                        pi, pb, b_idx, en_text
+                    ),
+                    should_cancel=lambda: run_id != self._active_run_id,
+                    history=_history_for_page(p_idx),
+                )
 
             def emit_streamed_bubble(page_idx: int, page_bubbles: list, b_idx: int, en_text: str) -> None:
                 if run_id != self._active_run_id or not (0 <= b_idx < len(page_bubbles)):
@@ -1249,15 +1136,9 @@ class ShiokazeWindow(QWidget):
                         return
                     with items_lock:
                         page_slots[page_idx] = [None] * len(page_bubbles)
-                    fut = pool.submit(
-                        self._call_translate_bubbles,
-                        [b.jp_text for b in page_bubbles],
-                        settings_snapshot,
-                        on_bubble=lambda b_idx, en_text, p_idx=page_idx, p_bubs=page_bubbles: emit_streamed_bubble(
-                            p_idx, p_bubs, b_idx, en_text
-                        ),
-                        should_cancel=lambda: run_id != self._active_run_id,
-                    )
+                    page_jp_cache[page_idx] = [b.jp_text for b in page_bubbles]
+                    fut = pool.submit(_translate_page, page_idx, page_bubbles)
+                    page_futures[page_idx] = fut
                     page_jobs.append((page_idx, total_pages, page_bubbles, fut))
                     if page_idx == 0 and total_pages > 1:
                         self.status_updated.emit(
@@ -1287,15 +1168,9 @@ class ShiokazeWindow(QWidget):
                     )
                     with items_lock:
                         page_slots[0] = [None] * len(bubbles)
-                    fut = pool.submit(
-                        self._call_translate_bubbles,
-                        [b.jp_text for b in bubbles],
-                        settings_snapshot,
-                        on_bubble=lambda b_idx, en_text: emit_streamed_bubble(
-                            0, bubbles, b_idx, en_text
-                        ),
-                        should_cancel=lambda: run_id != self._active_run_id,
-                    )
+                    page_jp_cache[0] = [b.jp_text for b in bubbles]
+                    fut = pool.submit(_translate_page, 0, bubbles)
+                    page_futures[0] = fut
                     page_jobs.append((0, 1, bubbles, fut))
 
                 all_items: list[BubbleOverlayItem] = []
@@ -1304,6 +1179,13 @@ class ShiokazeWindow(QWidget):
                     translations = fut.result()
                     if run_id != self._active_run_id:
                         return
+                    if len(translations) == len(page_bubbles):
+                        valid_pairs = [
+                            (b.jp_text.strip(), (en or "").strip())
+                            for b, en in zip(page_bubbles, translations)
+                            if b.jp_text.strip() and (en or "").strip()
+                        ]
+                        self._append_dialogue_history(valid_pairs, history_epoch)
                     page_items = self._build_overlay_items(page_bubbles, translations)
                     with items_lock:
                         page_slots[page_idx] = list(page_items)

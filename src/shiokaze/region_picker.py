@@ -98,7 +98,10 @@ class RegionPicker(QWidget):
 
             dim_text = f"{sel.width()} × {sel.height()}"
             badge = QRect(
-                sel.right() - 92, min(self.height() - 34, sel.bottom() + 8), 92, 24
+                max(8, sel.right() - 92),
+                min(self.height() - 34, sel.bottom() + 8),
+                92,
+                24,
             )
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(255, 255, 255, 235))

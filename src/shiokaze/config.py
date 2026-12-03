@@ -75,9 +75,10 @@ class Settings:
         return settings
 
     def save(self) -> None:
-        """Persist settings to disk."""
+        """Persist settings to disk with owner-only permissions (0o600)."""
         APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
         SETTINGS_PATH.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        os.chmod(SETTINGS_PATH, 0o600)
 
 
 def resolve_detector_model_id() -> str:

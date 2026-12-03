@@ -596,6 +596,137 @@ class TestTranslator(unittest.TestCase):
             self.assertEqual(calls[2][2]["chat_template_kwargs"], {"enable_thinking": True})
             self.assertEqual(calls[2][3]["authorization"], "Bearer tok-123")
 
+    def test_dialogue_history_prompt_and_cache_isolation(self) -> None:
+        calls: list[dict] = []
+
+        class FakeResponse:
+            status_code = 200
+
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def json(self) -> dict:
+                return self._payload
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def stream(self, method: str, url: str, json: dict, headers: dict):
+                raise RuntimeError("unused in no-callback mode")
+
+            def post(self, url: str, json: dict, headers: dict):
+                calls.append(json)
+                idx = len(calls)
+                return FakeResponse(
+                    {
+                        "choices": [
+                            {"message": {"content": f'{{"0": "Line {idx}"}}'}}
+                        ]
+                    }
+                )
+
+        s = Settings(
+            provider="llamacpp",
+            llamacpp_base_url="http://localhost:8080",
+            llamacpp_model="gemma",
+        )
+        with patch("shiokaze.translator._CACHE", TranslationCache()), patch(
+            "shiokaze.translator.httpx.Client", FakeClient
+        ):
+            out1 = translate_bubbles(["うん"], s, history=[("大丈夫？", "Are you okay?")])
+            out2 = translate_bubbles(["うん"], s, history=[("大丈夫？", "Are you okay?")])
+            out3 = translate_bubbles(["うん"], s, history=[("待って", "")])
+
+        self.assertEqual(out1, ["Line 1"])
+        self.assertEqual(out2, ["Line 1"])
+        self.assertEqual(out3, ["Line 2"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("[大丈夫？] -> [Are you okay?]", calls[0]["messages"][0]["content"])
+        self.assertIn("[待って] -> (pending)", calls[1]["messages"][0]["content"])
+
+    def test_sse_network_error_falls_back_to_non_streaming_post(self) -> None:
+        import httpx as _httpx
+
+        post_calls: list[dict] = []
+
+        class BrokenStreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def iter_lines(self):
+                yield 'data: {"choices": [{"delta": {"content": "{\\"0\\": \\"Hey!\\","}}]}'
+                raise _httpx.ReadError("stream interrupted")
+
+        class FakePostResponse:
+            status_code = 200
+
+            def json(self) -> dict:
+                return {"choices": [{"message": {"content": '{"0": "Hey!", "1": "Run!"}'}}]}
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def stream(self, method: str, url: str, json: dict, headers: dict):
+                return BrokenStreamResponse()
+
+            def post(self, url: str, json: dict, headers: dict):
+                post_calls.append(json)
+                return FakePostResponse()
+
+        s = Settings(
+            provider="llamacpp",
+            llamacpp_base_url="http://localhost:8080",
+            llamacpp_model="gemma",
+        )
+        emitted: list[tuple[int, str]] = []
+        with patch("shiokaze.translator._CACHE", TranslationCache()), patch(
+            "shiokaze.translator.httpx.Client", FakeClient
+        ):
+            out = translate_bubbles(
+                ["おい", "逃げろ"],
+                s,
+                on_bubble=lambda idx, text: emitted.append((idx, text)),
+            )
+
+        self.assertEqual(out, ["Hey!", "Run!"])
+        # Bubble 0 streamed before ReadError; fallback emitted only bubble 1
+        self.assertEqual(emitted, [(0, "Hey!"), (1, "Run!")])
+        self.assertEqual(len(post_calls), 1)
+        self.assertNotIn("stream", post_calls[0])
+
+        # Cancellation must suppress fallback even on stream failure
+        post_calls.clear()
+        with patch("shiokaze.translator._CACHE", TranslationCache()), patch(
+            "shiokaze.translator.httpx.Client", FakeClient
+        ):
+            cancelled_out = translate_bubbles(
+                ["おい", "逃げろ"],
+                s,
+                on_bubble=lambda idx, text: None,
+                should_cancel=lambda: True,
+            )
+        self.assertEqual(cancelled_out, ["", ""])
+        self.assertEqual(len(post_calls), 0)
+
 
 class TestSettingsAndWindow(unittest.TestCase):
     def test_settings_round_trip_context_and_always_on_top(self) -> None:
@@ -607,6 +738,7 @@ class TestSettingsAndWindow(unittest.TestCase):
             ):
                 s = Settings(always_on_top=False, translation_context="Ren = male; Yuki = senpai")
                 s.save()
+                self.assertEqual(os.stat(settings_file).st_mode & 0o777, 0o600)
                 loaded = Settings.load()
                 self.assertFalse(loaded.always_on_top)
                 self.assertEqual(loaded.translation_context, "Ren = male; Yuki = senpai")
@@ -710,6 +842,54 @@ class TestSettingsAndWindow(unittest.TestCase):
                 finally:
                     win.close()
 
+    def test_window_ui_polish_and_accessibility(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    self.assertIn("QPushButton:focus", win.styleSheet())
+                    self.assertIn("QCheckBox:focus", win.styleSheet())
+                    self.assertFalse(win.full_screen_btn.isEnabled())
+                    self.assertFalse(win.reset_history_btn.isEnabled())
+                    self.assertEqual(win.reset_history_btn.text(), "Reset History")
+
+                    win._on_region_picked([10, 10, 400, 400])
+                    self.assertTrue(win.full_screen_btn.isEnabled())
+                    win._on_region_picked(None)
+                    self.assertFalse(win.full_screen_btn.isEnabled())
+
+                    self.assertTrue(
+                        bool(win.status_label.textInteractionFlags() & Qt.TextSelectableByMouse)
+                    )
+                    win._set_status("Error: sample failure")
+                    self.assertEqual(win.status_label.toolTip(), "Error: sample failure")
+                    self.assertEqual(win.temperature_spin.textFromValue(0.20), "0.20")
+
+                    win._set_busy_ui(True)
+                    self.assertFalse(win.snapshot_btn.isEnabled())
+                    self.assertEqual(win.snapshot_btn.text(), "Translating...")
+                    win._set_busy_ui(False)
+                    self.assertTrue(win.snapshot_btn.isEnabled())
+
+                    llama_idx = win.provider_combo.findData("llamacpp")
+                    with patch.object(ShiokazeWindow, "_fetch_llamacpp_models_async"):
+                        win.provider_combo.setCurrentIndex(llama_idx)
+                    win._fetch_user_initiated = True
+                    win._fetch_target_url = "https://conv.shore-keeper.com"
+                    win.fetch_models_btn.setEnabled(False)
+                    win._on_llamacpp_models_ready([])
+                    self.assertTrue(win.fetch_models_btn.isEnabled())
+                    self.assertIn("Error: Could not fetch models", win.status_label.text())
+                finally:
+                    win.close()
+
     def test_overlay_hides_only_hovered_bubble(self) -> None:
         _app = QApplication.instance() or QApplication([])
         screen = _app.primaryScreen()
@@ -772,6 +952,48 @@ class TestSettingsAndWindow(unittest.TestCase):
             self.assertTrue(overlay.isVisible())
             overlay.clear_items()
             self.assertFalse(overlay.isVisible())
+        finally:
+            overlay.close()
+
+    def test_overlay_layout_cache_reuses_and_prunes(self) -> None:
+        _app = QApplication.instance() or QApplication([])
+        overlay = BubbleOverlay(_app.primaryScreen())
+        try:
+            overlay.resize(320, 240)
+            b1 = BubbleOverlayItem(10, 10, 120, 60, (255, 255, 255), (0, 0, 0), "First line")
+            b2 = BubbleOverlayItem(150, 10, 120, 60, (255, 255, 255), (0, 0, 0), "Second line")
+
+            fit_calls = 0
+            orig_fit = overlay._fit_font
+
+            def counted_fit(*args, **kwargs):
+                nonlocal fit_calls
+                fit_calls += 1
+                return orig_fit(*args, **kwargs)
+
+            with patch.object(overlay, "_fit_font", side_effect=counted_fit):
+                overlay.set_items([b1])
+                overlay.grab()
+                self.assertEqual(fit_calls, 1)
+
+                # Streaming append keeps b1 cached and only computes b2
+                overlay.set_items([b1, b2])
+                overlay.grab()
+                self.assertEqual(fit_calls, 2)
+
+                # Repaint with identical items uses cache completely
+                overlay.grab()
+                self.assertEqual(fit_calls, 2)
+                self.assertEqual(len(overlay._layout_cache), 2)
+
+                # Removing b1 prunes its cache entry
+                overlay.set_items([b2])
+                overlay.grab()
+                self.assertEqual(fit_calls, 2)
+                self.assertEqual(len(overlay._layout_cache), 1)
+
+                overlay.clear_items()
+                self.assertEqual(len(overlay._layout_cache), 0)
         finally:
             overlay.close()
 
@@ -1012,6 +1234,86 @@ class TestPageCache(unittest.TestCase):
                 finally:
                     win.close()
 
+    def test_dialogue_history_updates_and_isolates_page_cache_hit(self) -> None:
+        import threading as _threading
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir)
+            settings_file = app_dir / "settings.json"
+            with patch.object(config_mod, "APP_SUPPORT_DIR", app_dir), patch.object(
+                config_mod, "SETTINGS_PATH", settings_file
+            ), patch.object(ShiokazeWindow, "_warmup_pipeline"), patch(
+                "shiokaze.app.GlobalHotkeys.start"
+            ), patch("shiokaze.app.QSystemTrayIcon.show"):
+                win = ShiokazeWindow()
+                try:
+                    img1 = Image.new("RGB", (600, 800), (245, 245, 245))
+                    img2 = Image.new("RGB", (600, 800), (200, 200, 200))
+                    page1_bubbles = [
+                        DetectedBubble(0, 100, 100, 120, 80, 0.9, "大丈夫？", (255, 255, 255), (0, 0, 0))
+                    ]
+                    page2_bubbles = [
+                        DetectedBubble(1, 100, 100, 120, 80, 0.9, "うん", (255, 255, 255), (0, 0, 0))
+                    ]
+                    seen_histories: list[list[tuple[str, str]]] = []
+
+                    def fake_translate(jp_texts, settings, on_bubble=None, should_cancel=None, history=None):
+                        seen_histories.append(list(history or []))
+                        return ["Are you okay?"] if jp_texts == ["大丈夫？"] else ["Yeah."]
+
+                    # Capture 1: Page 1 miss -> updates _dialogue_history
+                    with patch("shiokaze.app.capture_screen", return_value=(img1, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", return_value=page1_bubbles
+                    ), patch("shiokaze.app.translate_bubbles", side_effect=fake_translate):
+                        t1 = _threading.Thread(target=win._run_capture_and_translate, args=(win._active_run_id,))
+                        t1.start()
+                        t1.join(timeout=5.0)
+                        _app.processEvents()
+
+                    self.assertEqual(list(win._dialogue_history), [("大丈夫？", "Are you okay?")])
+                    self.assertEqual(seen_histories, [[]])
+
+                    # Capture 2: Page 1 cache hit -> translate not called, history NOT duplicated
+                    with patch("shiokaze.app.capture_screen", return_value=(img1, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", side_effect=AssertionError("PageCache should skip OCR")
+                    ), patch("shiokaze.app.translate_bubbles", side_effect=AssertionError("PageCache should skip LLM")):
+                        win._run_capture_and_translate(win._active_run_id)
+                        _app.processEvents()
+
+                    self.assertEqual(list(win._dialogue_history), [("大丈夫？", "Are you okay?")])
+
+                    # Capture 3: Page 2 miss -> receives Page 1 history cleanly
+                    with patch("shiokaze.app.capture_screen", return_value=(img2, (0, 0))), patch.object(
+                        win.pipeline, "detect_and_ocr", return_value=page2_bubbles
+                    ), patch("shiokaze.app.translate_bubbles", side_effect=fake_translate):
+                        t3 = _threading.Thread(target=win._run_capture_and_translate, args=(win._active_run_id,))
+                        t3.start()
+                        t3.join(timeout=5.0)
+                        _app.processEvents()
+
+                    self.assertEqual(seen_histories[-1], [("大丈夫？", "Are you okay?")])
+                    self.assertEqual(
+                        list(win._dialogue_history),
+                        [("大丈夫？", "Are you okay?"), ("うん", "Yeah.")],
+                    )
+
+                    # Reset History button & method clear history cleanly
+                    self.assertEqual(win.reset_history_btn.text(), "Reset History (2)")
+                    self.assertTrue(win.reset_history_btn.isEnabled())
+                    win.reset_dialogue_history()
+                    self.assertEqual(list(win._dialogue_history), [])
+                    self.assertEqual(win.reset_history_btn.text(), "Reset History")
+                    self.assertFalse(win.reset_history_btn.isEnabled())
+
+                    # Context change clears history automatically
+                    win._dialogue_history.append(("A", "B"))
+                    win.context_input.setPlainText("Hero = male")
+                    win._save_settings_from_ui()
+                    self.assertEqual(list(win._dialogue_history), [])
+                finally:
+                    win.close()
+
 
 class TestPipelineHelpers(unittest.TestCase):
     def test_detect_panels_and_spread_split(self) -> None:
@@ -1131,6 +1433,47 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertGreater(bubbles[0].x, 100)
         self.assertGreater(bubbles[0].y, 50)
         self.assertEqual(bubbles[0].fg_rgb, (20, 20, 20))
+
+    def test_panel_detector_uses_only_frame_class(self) -> None:
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(config_mod, "DEFAULT_MODELS_DIR", Path(tmpdir)):
+                self.assertEqual(
+                    config_mod.resolve_detector_model_id(),
+                    "ogkalu/comic-text-and-bubble-detector",
+                )
+                self.assertEqual(
+                    config_mod.resolve_panel_detector_model_id(),
+                    "mayocream/comic-layout-yolo26s",
+                )
+
+        class FakeBoxes:
+            def __init__(self, xyxy, cls_ids, confs) -> None:
+                self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+                self.cls = torch.tensor(cls_ids, dtype=torch.float32)
+                self.conf = torch.tensor(confs, dtype=torch.float32)
+
+        class FakeResult:
+            names = {0: "frame", 1: "text", 2: "balloon"}
+            boxes = FakeBoxes(
+                xyxy=[
+                    [10.0, 10.0, 590.0, 790.0],    # frame
+                    [100.0, 100.0, 220.0, 260.0],  # balloon (ignored by panel detector)
+                    [125.0, 125.0, 195.0, 235.0],  # text (ignored by panel detector)
+                ],
+                cls_ids=[0.0, 2.0, 1.0],
+                confs=[0.95, 0.91, 0.88],
+            )
+
+        class FakeYolo:
+            def predict(self, *args, **kwargs):
+                return [FakeResult()]
+
+        pipe = BubblePipeline()
+        pipe._panel_detector = FakeYolo()
+        panels = pipe._detect_panel_boxes(Image.new("RGB", (600, 950), (255, 255, 255)))
+        self.assertEqual(panels, [(10, 10, 590, 790)])
 
     def test_batched_ocr_area_sorted_and_order_restored(self) -> None:
         import torch

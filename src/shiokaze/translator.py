@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import OrderedDict
 from collections.abc import Callable
@@ -10,6 +11,8 @@ from collections.abc import Callable
 import httpx
 
 from .config import Settings
+
+logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = (
     "You are an expert Japanese-to-English manga translator. "
@@ -23,19 +26,50 @@ _SYSTEM_PROMPT = (
 )
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_MAX_HISTORY_ENTRIES = 12
 
 
-def _build_system_prompt(context: str) -> str:
-    """Append user-supplied series/character/pronoun context to the base system prompt."""
+def _format_history_prompt(history: list[tuple[str, str]] | None) -> str:
+    """Format recent `(jp, en)` dialogue pairs into a compact read-only prompt block."""
+    if not history:
+        return ""
+    lines: list[str] = []
+    for jp, en in list(history)[-_MAX_HISTORY_ENTRIES:]:
+        jp_clean = re.sub(r"\s+", " ", str(jp or "")).strip()
+        en_clean = re.sub(r"\s+", " ", str(en or "")).strip()
+        if not jp_clean:
+            continue
+        if en_clean:
+            lines.append(f"[{jp_clean}] -> [{en_clean}]")
+        else:
+            lines.append(f"[{jp_clean}] -> (pending)")
+    if not lines:
+        return ""
+    return "<RECENT_DIALOGUE_HISTORY>\n" + "\n".join(lines) + "\n</RECENT_DIALOGUE_HISTORY>"
+
+
+def _build_system_prompt(
+    context: str,
+    history: list[tuple[str, str]] | None = None,
+) -> str:
+    """Append user-supplied series/character/pronoun context and recent dialogue history."""
+    parts = [_SYSTEM_PROMPT]
     cleaned = context.strip()
-    if not cleaned:
-        return _SYSTEM_PROMPT
-    return (
-        f"{_SYSTEM_PROMPT}\n\n"
-        "User-provided series context & glossary (follow strictly for character names, genders, "
-        "pronouns, honorifics, relationships, and tone):\n"
-        f"{cleaned}"
-    )
+    if cleaned:
+        parts.append(
+            "User-provided series context & glossary (follow strictly for character names, genders, "
+            "pronouns, honorifics, relationships, and tone):\n"
+            f"{cleaned}"
+        )
+    history_block = _format_history_prompt(history)
+    if history_block:
+        parts.append(
+            "Recent dialogue history (read-only reference ONLY for tone, pronouns, honorifics, "
+            "and speaker continuity; do NOT translate or include these lines in your output — "
+            'translate ONLY the numbered lines in the current request into {"0": "...", "1": "..."}):\n'
+            f"{history_block}"
+        )
+    return "\n\n".join(parts)
 
 
 class TranslationError(RuntimeError):
@@ -328,6 +362,38 @@ def _iter_sse_json_events(resp: httpx.Response):
             continue
 
 
+def _emit_missing_and_merge(
+    streamed: dict[int, str],
+    completed: list[str],
+    count: int,
+    on_bubble: Callable[[int, str], None],
+) -> list[str]:
+    """Emit any unstreamed non-empty bubbles and return the merged translation list."""
+    for idx in range(count):
+        text = completed[idx] if idx < len(completed) else ""
+        if idx not in streamed and text:
+            on_bubble(idx, text)
+    return [
+        streamed.get(i, completed[i] if i < len(completed) else "")
+        for i in range(count)
+    ]
+
+
+def _post_json_request(
+    url: str,
+    body: dict,
+    headers: dict[str, str],
+    provider_label: str,
+    timeout: float = 45.0,
+) -> dict:
+    """Execute a non-streaming JSON POST request and raise TranslationError on HTTP >= 400."""
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.post(url, json=body, headers=headers)
+    if resp.status_code >= 400:
+        raise TranslationError(f"{provider_label} API {resp.status_code}: {resp.text[:300]}")
+    return resp.json()
+
+
 def _stream_json_translation(
     url: str,
     body: dict,
@@ -337,6 +403,7 @@ def _stream_json_translation(
     on_bubble: Callable[[int, str], None],
     should_cancel: Callable[[], bool] | None,
     provider_label: str,
+    fallback_fn: Callable[[], list[str]] | None = None,
 ) -> tuple[list[str], bool]:
     """Stream SSE chunks, emit completed `(id, text)` bubbles, and return `(translations, cancelled)`."""
     parser = _IncrementalJsonMapParser()
@@ -344,36 +411,55 @@ def _stream_json_translation(
     streamed: dict[int, str] = {}
     cancelled = False
 
-    with httpx.Client(timeout=45.0) as client:
-        with client.stream("POST", url, json=body, headers=headers) as resp:
-            if resp.status_code >= 400:
-                resp.read()
-                raise TranslationError(f"{provider_label} API {resp.status_code}: {resp.text[:300]}")
+    def _run_fallback(reason: Exception) -> tuple[list[str], bool]:
+        if fallback_fn is None:
+            raise reason
+        logger.warning(
+            "%s SSE stream failed (%s); falling back to non-streaming POST.",
+            provider_label,
+            reason,
+        )
+        fallback_results = fallback_fn()
+        return _emit_missing_and_merge(streamed, fallback_results, count, on_bubble), False
 
-            for event in _iter_sse_json_events(resp):
-                if should_cancel is not None and should_cancel():
-                    cancelled = True
-                    break
-                delta = extract_delta(event)
-                if not delta:
-                    continue
-                raw_chunks.append(delta)
-                for idx, en_text in parser.feed(delta):
-                    if 0 <= idx < count:
-                        streamed[idx] = en_text
-                        on_bubble(idx, en_text)
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            with client.stream("POST", url, json=body, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    raise TranslationError(
+                        f"{provider_label} API {resp.status_code}: {resp.text[:300]}"
+                    )
 
-    if cancelled:
+                for event in _iter_sse_json_events(resp):
+                    if should_cancel is not None and should_cancel():
+                        cancelled = True
+                        break
+                    delta = extract_delta(event)
+                    if not delta:
+                        continue
+                    raw_chunks.append(delta)
+                    for idx, en_text in parser.feed(delta):
+                        if 0 <= idx < count:
+                            streamed[idx] = en_text
+                            on_bubble(idx, en_text)
+    except (httpx.TransportError, httpx.StreamError) as exc:
+        if cancelled or (should_cancel is not None and should_cancel()):
+            return [streamed.get(i, "") for i in range(count)], True
+        return _run_fallback(exc)
+
+    if cancelled or (should_cancel is not None and should_cancel()):
         return [streamed.get(i, "") for i in range(count)], True
 
     if len(streamed) == count:
         return [streamed[i] for i in range(count)], False
 
-    parsed = _parse_json_translations("".join(raw_chunks), count)
-    for idx, text in enumerate(parsed):
-        if idx not in streamed and text:
-            on_bubble(idx, text)
-    return [streamed.get(i, parsed[i]) for i in range(count)], False
+    try:
+        parsed = _parse_json_translations("".join(raw_chunks), count)
+    except (json.JSONDecodeError, TranslationError) as exc:
+        return _run_fallback(exc)
+
+    return _emit_missing_and_merge(streamed, parsed, count, on_bubble), False
 
 
 def _extract_claude_sse_delta(event: dict) -> str:
@@ -485,33 +571,31 @@ def _translate_claude(
     }
 
     url = "https://api.anthropic.com/v1/messages"
+
+    def _post_non_streaming() -> list[str]:
+        data = _post_json_request(url, body, headers, "Claude", timeout=45.0)
+        text_blocks = [
+            block.get("text", "")
+            for block in data.get("content", [])
+            if block.get("type") == "text"
+        ]
+        raw_text = "\n".join(text_blocks)
+        return _parse_json_translations(raw_text, len(jp_texts))
+
     if on_bubble is not None:
-        body["stream"] = True
         return _stream_json_translation(
             url,
-            body,
+            {**body, "stream": True},
             headers,
             _extract_claude_sse_delta,
             len(jp_texts),
             on_bubble,
             should_cancel,
             "Claude",
+            fallback_fn=_post_non_streaming,
         )
 
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(url, json=body, headers=headers)
-
-    if resp.status_code >= 400:
-        raise TranslationError(f"Claude API {resp.status_code}: {resp.text[:300]}")
-
-    data = resp.json()
-    text_blocks = [
-        block.get("text", "")
-        for block in data.get("content", [])
-        if block.get("type") == "text"
-    ]
-    raw_text = "\n".join(text_blocks)
-    return _parse_json_translations(raw_text, len(jp_texts)), False
+    return _post_non_streaming(), False
 
 
 def _translate_gemini(
@@ -556,6 +640,16 @@ def _translate_gemini(
         "content-type": "application/json",
     }
 
+    def _post_non_streaming() -> list[str]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+        data = _post_json_request(url, body, headers, "Gemini", timeout=45.0)
+        candidates = data.get("candidates", [])
+        if not candidates:
+            raise TranslationError("Gemini returned no candidates.")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        raw_text = "\n".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
+        return _parse_json_translations(raw_text, len(jp_texts))
+
     if on_bubble is not None:
         stream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:streamGenerateContent?alt=sse"
         return _stream_json_translation(
@@ -567,22 +661,10 @@ def _translate_gemini(
             on_bubble,
             should_cancel,
             "Gemini",
+            fallback_fn=_post_non_streaming,
         )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(url, json=body, headers=headers)
-
-    if resp.status_code >= 400:
-        raise TranslationError(f"Gemini API {resp.status_code}: {resp.text[:300]}")
-
-    data = resp.json()
-    candidates = data.get("candidates", [])
-    if not candidates:
-        raise TranslationError("Gemini returned no candidates.")
-    parts = candidates[0].get("content", {}).get("parts", [])
-    raw_text = "\n".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
-    return _parse_json_translations(raw_text, len(jp_texts)), False
+    return _post_non_streaming(), False
 
 
 def _translate_llamacpp(
@@ -626,31 +708,29 @@ def _translate_llamacpp(
         headers["authorization"] = f"Bearer {api_key.strip()}"
 
     url = f"{root}/v1/chat/completions"
+
+    def _post_non_streaming() -> list[str]:
+        data = _post_json_request(url, body, headers, "llama.cpp", timeout=60.0)
+        choices = data.get("choices", [])
+        if not choices:
+            raise TranslationError("llama.cpp returned no choices.")
+        raw_text = str(choices[0].get("message", {}).get("content") or "")
+        return _parse_json_translations(raw_text, len(jp_texts))
+
     if on_bubble is not None:
-        body["stream"] = True
         return _stream_json_translation(
             url,
-            body,
+            {**body, "stream": True},
             headers,
             _extract_llamacpp_sse_delta,
             len(jp_texts),
             on_bubble,
             should_cancel,
             "llama.cpp",
+            fallback_fn=_post_non_streaming,
         )
 
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.post(url, json=body, headers=headers)
-
-    if resp.status_code >= 400:
-        raise TranslationError(f"llama.cpp API {resp.status_code}: {resp.text[:300]}")
-
-    data = resp.json()
-    choices = data.get("choices", [])
-    if not choices:
-        raise TranslationError("llama.cpp returned no choices.")
-    raw_text = str(choices[0].get("message", {}).get("content") or "")
-    return _parse_json_translations(raw_text, len(jp_texts)), False
+    return _post_non_streaming(), False
 
 
 def translate_bubbles(
@@ -658,6 +738,7 @@ def translate_bubbles(
     settings: Settings,
     on_bubble: Callable[[int, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    history: list[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Translate ordered Japanese bubble transcripts to English using Claude, Gemini, or llama.cpp."""
     if not jp_texts:
@@ -688,11 +769,13 @@ def translate_bubbles(
         if provider == "llamacpp"
         else ""
     )
+    normalized_history = tuple((str(j), str(e)) for j, e in (history or ()))
     cache_key = (
         provider,
         endpoint_scope,
         model,
         context,
+        normalized_history,
         thinking_enabled,
         thinking_effort,
         effective_temp,
@@ -707,7 +790,7 @@ def translate_bubbles(
                 on_bubble(idx, en_text)
         return cached
 
-    system_prompt = _build_system_prompt(context)
+    system_prompt = _build_system_prompt(context, history=history)
     if provider == "claude":
         result, cancelled = _translate_claude(
             jp_texts,

@@ -108,6 +108,7 @@ class BubbleOverlay(QWidget):
         self.hidden_by_user = False
         self._hovered_indices: set[int] = set()
         self._cached_paths: list[tuple[int, BubbleOverlayItem, QPainterPath]] = []
+        self._layout_cache: dict[tuple, tuple[QRectF, QFont, int, str]] = {}
 
         self._hover_timer = QTimer(self)
         self._hover_timer.setInterval(45)
@@ -186,6 +187,46 @@ class BubbleOverlay(QWidget):
         if enabled:
             self._check_hover()
 
+    def _layout_cache_key(self, item: BubbleOverlayItem, ox: int, oy: int) -> tuple:
+        """Build a hashable cache key for an item's text-box and font-fit inputs."""
+        polygon_key = (
+            tuple((float(px), float(py)) for px, py in item.polygon)
+            if item.polygon
+            else None
+        )
+        return (
+            item.x,
+            item.y,
+            item.w,
+            item.h,
+            polygon_key,
+            item.text,
+            self.font_family,
+            self.min_font_size,
+            self.max_font_size,
+            ox,
+            oy,
+            self.width(),
+            self.height(),
+            self.devicePixelRatioF(),
+        )
+
+    def _prune_layout_cache(self) -> None:
+        """Drop layout cache entries that no longer match any active item."""
+        if not self._layout_cache:
+            return
+        geo = self.screen_.geometry()
+        ox, oy = geo.x(), geo.y()
+        active_keys = {
+            self._layout_cache_key(item, ox, oy)
+            for _idx, item, _path in self._cached_paths
+        }
+        self._layout_cache = {
+            key: value
+            for key, value in self._layout_cache.items()
+            if key in active_keys
+        }
+
     def set_items(self, items: list[BubbleOverlayItem]) -> None:
         if not items:
             self.clear_items()
@@ -193,6 +234,7 @@ class BubbleOverlay(QWidget):
         self.items = items
         self._hovered_indices.clear()
         self._rebuild_cached_paths()
+        self._prune_layout_cache()
         if not self.hidden_by_user and not self.isVisible():
             self.show()
             hide_from_capture(self, True)
@@ -204,6 +246,7 @@ class BubbleOverlay(QWidget):
     def clear_items(self) -> None:
         self.items = []
         self._cached_paths = []
+        self._layout_cache.clear()
         self._hovered_indices.clear()
         self._sync_hover_timer()
         self.update()
@@ -397,42 +440,51 @@ class BubbleOverlay(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setCompositionMode(QPainter.CompositionMode_Clear)
-        painter.fillRect(self.rect(), Qt.transparent)
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode_Clear)
+            painter.fillRect(self.rect(), Qt.transparent)
 
-        if self.hidden_by_user or not self.items:
-            return
+            if self.hidden_by_user or not self.items:
+                return
 
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setRenderHint(QPainter.TextAntialiasing, True)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
 
-        geo = self.screen_.geometry()
-        ox, oy = geo.x(), geo.y()
-        if not self._cached_paths:
-            self._rebuild_cached_paths()
+            geo = self.screen_.geometry()
+            ox, oy = geo.x(), geo.y()
+            if not self._cached_paths:
+                self._rebuild_cached_paths()
 
-        visible: list[tuple[BubbleOverlayItem, QPainterPath]] = []
+            visible: list[tuple[BubbleOverlayItem, QPainterPath]] = []
 
-        # Pass 1: Paint all opaque fill plates first so adjacent blocks never erase another's text
-        for idx, item, path in self._cached_paths:
-            if idx in self._hovered_indices:
-                continue
-            visible.append((item, path))
-            painter.setPen(Qt.NoPen)
-            alpha = 242 if item.is_free_text else 255
-            painter.setBrush(QColor(*item.bg_rgb, alpha))
-            painter.drawPath(path)
+            # Pass 1: Paint all opaque fill plates first so adjacent blocks never erase another's text
+            for idx, item, path in self._cached_paths:
+                if idx in self._hovered_indices:
+                    continue
+                visible.append((item, path))
+                painter.setPen(Qt.NoPen)
+                alpha = 242 if item.is_free_text else 255
+                painter.setBrush(QColor(*item.bg_rgb, alpha))
+                painter.drawPath(path)
 
-        # Pass 2: Render fitted English text strictly inside each visible block's interior path
-        for item, path in visible:
-            text_box = self._inscribed_box(path, item=item, ox=ox, oy=oy)
-            font, flags, fitted_text = self._fit_font(
-                painter,
-                item.text,
-                text_box,
-                path=path if item.polygon else None,
-            )
-            painter.setFont(font)
-            painter.setPen(QColor(*item.fg_rgb, 255))
-            painter.drawText(text_box, flags, fitted_text)
+            # Pass 2: Render fitted English text strictly inside each visible block's interior path
+            for item, path in visible:
+                cache_key = self._layout_cache_key(item, ox, oy)
+                cached = self._layout_cache.get(cache_key)
+                if cached is not None:
+                    text_box, font, flags, fitted_text = cached
+                else:
+                    text_box = self._inscribed_box(path, item=item, ox=ox, oy=oy)
+                    font, flags, fitted_text = self._fit_font(
+                        painter,
+                        item.text,
+                        text_box,
+                        path=path if item.polygon else None,
+                    )
+                    self._layout_cache[cache_key] = (text_box, font, flags, fitted_text)
+                painter.setFont(font)
+                painter.setPen(QColor(*item.fg_rgb, 255))
+                painter.drawText(text_box, flags, fitted_text)
+        finally:
+            painter.end()
