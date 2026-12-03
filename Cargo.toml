@@ -4,6 +4,7 @@ members = [
     "crates/shiokaze-core",
     "crates/shiokaze-backend-mlx",
     "crates/shiokaze-cli",
+    "crates/shiokaze-ffi",
 ]
 
 [workspace.package]

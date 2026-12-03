@@ -1,0 +1,4 @@
+module CShiokaze {
+    header "shiokaze_ffi.h"
+    export *
+}
