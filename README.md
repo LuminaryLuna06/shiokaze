@@ -1,68 +1,66 @@
-# Shiokaze (潮風)
+# Shiokaze (潮風) — True Native Core
 
-Live macOS Japanese-to-English manga speech-bubble translator (`v0.5.0`).
+True Native macOS (Apple Silicon first, Windows later) rewrite of **Shiokaze**, transitioning the pre-LLM computer vision and OCR pipeline from Python/PyTorch/Qt into **Rust + ONNX Runtime CoreML + C++17 MLX Metal GPU**.
 
-**Shiokaze** captures your screen or selected reading region, detects speech-bubble and free-standing text blocks locally with **RT-DETR-v2** (`ogkalu/comic-text-and-bubble-detector`), detects manga panel frames with **Koharu YOLO26s** (`mayocream/comic-layout-yolo26s`), and runs OCR with **`manga-ocr`** on Apple **MPS**, translates dialogue in context with **Claude**, **Gemini**, or local **`llama.cpp`**, and paints opaque, auto-fitted English translations directly over the original text via a transparent, click-through macOS overlay.
+> **Project Status (`0.6.0-dev` on `main`):**
+> - **Ready today on `main`:** Verified headless pre-LLM core engine (`shiokaze-cli`) — parallel RT-DETR-v2 + YOLO26s detection via ONNX Runtime CoreML, 2-page spread detection & RTL reading order, async bubble contour/color extraction, and batched Beam-4 `manga-ocr` via C++17 MLX FP16 Metal GPU (**~370 ms** Page-1-to-LLM, **~749 ms** 2-page spread on Apple M1 Pro).
+> - **Not built yet on `main`:** Desktop GUI shell (`apps/macos` SwiftPM AppKit overlay, `ScreenCaptureKit` capture, region picker, global hotkeys, floating bar) and native HTTP/2 SSE LLM translator/cache/`shiokaze-ffi` bridge.
+> - **Runnable Desktop App (`v0.5.0`):** Preserved intact on the [`python-v0.5`](../../tree/python-v0.5) branch.
 
-## Features
-- **RT-DETR-v2 Text & Bubble Detection + In-Bubble Replacement:** Uses `ogkalu/comic-text-and-bubble-detector` + `manga-ocr` for high-recall speech-bubble and free-text detection, samples each bubble's interior background color, extracts exact interior contours (with Voronoi partitioning for conjoined bubbles), and caches fitted bubble layouts on `BubbleOverlay` during streaming.
-- **2-Page Spread & YOLO26s Panel Ordering (`Split 2-page`):** Detects wide 2-page spreads at the center gutter and individual panel frames using `mayocream/comic-layout-yolo26s` (with OpenCV fallback), sorting bubbles panel-by-panel in Japanese right-to-left order and displaying Page 1 (Right) immediately while Page 2 (Left) translates in parallel.
-- **Rolling Dialogue History (`Reset History`):** Maintains a rolling session buffer of recent `[JP] -> [EN]` dialogue pairs (up to 12 pairs) across consecutive pages—including Page 1 → Page 2 spread bridging—to keep pronouns and tone consistent without mutating history on `PageCache` hits. Automatically clears when changing the capture region or translation context, or manually via **Reset History**.
-- **Streaming Translation with Resilient Fallback:** Streams bubble-by-bubble translations over SSE for Claude, Gemini, and `llama.cpp`, automatically falling back to a standard non-streaming POST request if an SSE stream disconnects or returns incomplete JSON.
-- **Hover-to-Peek (`Hide on hover`):** Move the cursor over any translated bubble to temporarily reveal the original Japanese artwork/text underneath while keeping the overlay click-through.
-- **Translation Context & Pronoun Guide:** Add persistent series notes (character names, genders, honorifics, tone) to keep pronouns and addressing consistent across pages.
-- **Cloud & Local `llama.cpp` Support:** Supports Anthropic Claude, Google Gemini, and OpenAI-compatible `llama.cpp` endpoints (`/v1/chat/completions` + `/v1/models` discovery), plus adaptive **Thinking Effort** (`Low` / `Medium` / `High` / `Max`) and custom **Temperature** (automatically enabled when Thinking is off and supported by the model).
-- **Two-Layer Instant Cache:** A thumbnail-based `PageCache` restores previously read pages in milliseconds without re-running OCR or LLM calls, backed by an in-memory translation LRU cache.
-- **Floating Light UI & Compact Mode:** Always-on-top control bar that stays visible across Spaces and full-screen readers, with a **Compact / Expand** toggle for minimal reading distraction and instant bubble clearing on page changes.
-- **Snapshot & Live Watch Modes:** Translate on demand with a global shortcut or enable **Live Watch** to automatically clear old bubbles on page turns and re-translate once settled.
-- **Self-Excluding Overlay:** Uses `NSWindowSharingNone` on macOS so screen captures never re-read Shiokaze's own overlays or control panel.
+---
 
-## Requirements
-- macOS (Apple Silicon recommended for MPS acceleration)
-- Python 3.11 – 3.13
-- An Anthropic (Claude) API key, a Google (Gemini) API key, or a local/remote `llama.cpp` server
+## Workspace Layout
 
-## Installation
-
-```bash
-git clone https://github.com/LuminaryLuna06/shiokaze.git
-cd shiokaze
-uv venv -p 3.12
-uv pip install -e .
+```text
+shiokaze/
+├── Cargo.toml                  # Workspace manifest
+├── crates/
+│   ├── shiokaze-core/          # Platform-agnostic Rust core (ORT CoreML detectors, layout, contours, OCR traits)
+│   ├── shiokaze-backend-mlx/   # Apple Silicon C++17 MLX Metal GPU manga-ocr engine
+│   └── shiokaze-cli/           # Headless CLI runner & verifier (shiokaze-cli)
+├── scripts/
+│   └── export_models.py        # ONNX export utility for RT-DETR-v2 & YOLO26s
+└── docs/                       # Design plans and notes
 ```
 
-Run the app:
+Upcoming modules on `main`:
+- `crates/shiokaze-core` translator/cache/config (`reqwest` HTTP/2 SSE + `PageCache` + `TranslationCache` + rolling dialogue history)
+- `crates/shiokaze-ffi` C ABI bridge
+- `apps/macos` SwiftPM AppKit desktop app (`ScreenCaptureKit`, click-through `BubbleOverlay` with `NSWindowSharingNone`, `RegionPicker`, global hotkeys)
+
+---
+
+## Prerequisites (macOS Apple Silicon)
+
+- Rust toolchain (`rustc` + `cargo`)
+- Apple Command Line Tools (`clang++`)
+- **MLX C++ headers & `libmlx.dylib`**:
+  ```bash
+  brew install mlx
+  ```
+  *(Alternatively, set `MLX_PREFIX` to any prefix containing `include/mlx/mlx.h` and `lib/libmlx.dylib`.)*
+- Local models in `~/Library/Application Support/Shiokaze/models/`:
+  - `manga-ocr-base/` (Hugging Face `kha-white/manga-ocr-base`)
+  - `onnx/rtdetr_v2.onnx` and `onnx/yolo26s_640_det.onnx` (exported via `scripts/export_models.py`)
+
+---
+
+## Build & Run
+
+Run unit tests:
 
 ```bash
-.venv/bin/shiokaze
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo test --workspace
 ```
 
-On first run, RT-DETR speech-bubble weights (`ogkalu/comic-text-and-bubble-detector`), Koharu YOLO26s panel detector weights (`mayocream/comic-layout-yolo26s`), and `manga-ocr` weights are downloaded automatically to the local model cache (`~/Library/Application Support/Shiokaze/models/` or Hugging Face cache). Grant **Screen Recording** (and **Input Monitoring** for global hotkeys) in macOS *System Settings → Privacy & Security*.
-
-## Project Structure
-
-- `src/shiokaze/app.py` — `ShiokazeWindow` control panel, capture/translate coordination, rolling dialogue history, and Live Watch loop
-- `src/shiokaze/styles.py` — `APP_STYLESHEET`, `ChevronComboBox`, and `make_tray_icon` UI styling primitives
-- `src/shiokaze/pipeline.py` — `BubblePipeline` (`ogkalu` RT-DETR-v2 text/bubble detection, `mayocream/comic-layout-yolo26s` panel detection, RTL sorting, bubble contour extraction, `manga-ocr`)
-- `src/shiokaze/translator.py` — `translate_bubbles`, `TranslationCache`, SSE streaming + POST fallback for Claude, Gemini, and `llama.cpp`
-- `src/shiokaze/overlay.py` — `BubbleOverlay` click-through window with hover-to-peek and cached bubble text layout
-- `src/shiokaze/page_cache.py` — `PageCache` thumbnail-based instant page cache
-- `src/shiokaze/config.py` — `Settings` persistence and local model path resolution
-- `src/shiokaze/region_picker.py` — `RegionPicker` screen capture region selector
-- `src/shiokaze/hotkeys.py` — `GlobalHotkeys` macOS global shortcut listener
-- `src/shiokaze/macos_window.py` — macOS screen capture and `NSWindowSharingNone` helpers
-
-## Shortcuts
-
-| Shortcut | Action |
-|---|---|
-| `Ctrl + Option + Q` | Snapshot: capture screen/region & translate into bubbles |
-| `Ctrl + Option + L` | Toggle Live Auto-Watch mode |
-| `Ctrl + Option + R` | Drag a custom capture region (`F` for full screen) |
-| `Ctrl + Option + H` | Hide / show translated bubble overlay |
-
-## Running Tests
+Build release CLI:
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p shiokaze-cli
+```
+
+Run headless detection + RTL layout + MLX OCR on a manga image or 2-page spread:
+
+```bash
+./target/release/shiokaze-cli path/to/manga_page.png
 ```

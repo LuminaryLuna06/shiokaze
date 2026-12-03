@@ -1,0 +1,10 @@
+[package]
+name = "shiokaze-backend-mlx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+shiokaze-core = { path = "../shiokaze-core" }
