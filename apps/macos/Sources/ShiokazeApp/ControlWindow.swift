@@ -133,7 +133,7 @@ final class ControlWindowController: NSWindowController, NSWindowDelegate, NSTex
             backing: .buffered,
             defer: false
         )
-        win.title = "Shiokaze v0.6.0 Native"
+        win.title = "Shiokaze v0.6.1 Native"
         win.appearance = NSAppearance(named: .aqua)
         win.backgroundColor = NSColor(calibratedRed: 0.969, green: 0.980, blue: 0.992, alpha: 1)
         win.isReleasedWhenClosed = false
@@ -285,7 +285,7 @@ final class ControlWindowController: NSWindowController, NSWindowDelegate, NSTex
         kanjiLbl.font = .systemFont(ofSize: 13, weight: .medium)
         kanjiLbl.textColor = NSColor(calibratedRed: 0.392, green: 0.455, blue: 0.545, alpha: 1)
 
-        let verLbl = NSTextField(labelWithString: "  v0.6.0 Native  ")
+        let verLbl = NSTextField(labelWithString: "  v0.6.1 Native  ")
         verLbl.font = .systemFont(ofSize: 11, weight: .semibold)
         verLbl.textColor = NSColor(calibratedRed: 0.012, green: 0.412, blue: 0.631, alpha: 1)
         verLbl.wantsLayer = true

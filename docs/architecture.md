@@ -1,6 +1,6 @@
 # Shiokaze Architecture & Implementation Notes
 
-This document holds the low-level pipeline details, model configurations, and workspace layout for Shiokaze (`v0.6.0-dev`).
+This document holds the low-level pipeline details, model configurations, and workspace layout for Shiokaze (`v0.6.1`).
 
 ## Processing Pipeline
 

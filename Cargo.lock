@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "shiokaze-backend-mlx"
-version = "0.6.0-dev"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "shiokaze-cli"
-version = "0.6.0-dev"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "image",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "shiokaze-core"
-version = "0.6.0-dev"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "fast_image_resize",
@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "shiokaze-ffi"
-version = "0.6.0-dev"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "serde",
