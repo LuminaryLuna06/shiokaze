@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
     private var busy = false
     private var liveActive = false
     private var pendingSettle = false
+    private var liveCheckInFlight = false
     private var liveTimer: Timer?
     private var fontFamily = "Roboto"
     private var fetchUserInitiated = false
@@ -183,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         if liveActive {
             bridge.resetLiveBaseline()
             pendingSettle = false
+            liveCheckInFlight = false
             let interval = max(0.25, Double(settings.live_interval_ms) / 1000.0)
             liveTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
                 self?.onLiveTick()
@@ -191,12 +193,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         } else {
             liveTimer?.invalidate()
             liveTimer = nil
+            liveCheckInFlight = false
             controlWindow.setStatus("Live watch stopped.")
         }
     }
 
     private func onLiveTick() {
-        guard liveActive, !busy, bridge.isReady else { return }
+        guard liveActive, !busy, !liveCheckInFlight, bridge.isReady else { return }
+        liveCheckInFlight = true
         let regionSnap = settings.region
         let settingsSnap = settings
         Task {
@@ -206,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
                     guard let self else { return }
                     let check = self.bridge.checkLiveFrame(frame, settings: settingsSnap)
                     DispatchQueue.main.async {
+                        self.liveCheckInFlight = false
                         guard self.liveActive, !self.busy else { return }
                         switch check {
                         case .unchanged:
@@ -227,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
                 }
             } catch {
                 DispatchQueue.main.async {
+                    self.liveCheckInFlight = false
                     self.controlWindow.setStatus("Capture error: \(error.localizedDescription)")
                 }
             }

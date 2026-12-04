@@ -338,8 +338,6 @@ impl<O: OcrBackend + Send + Sync> ShiokazeEngine<O> {
 
         let img_rgb = image::RgbImage::from_raw(img_w, img_h, rgb.to_vec())
             .ok_or_else(|| anyhow::anyhow!("invalid RGB buffer size"))?;
-        let rgb_arc = Arc::new(rgb.to_vec());
-        let containers_arc = Arc::new(bubble_containers);
 
         let (base_history, history_epoch) = {
             let guard = self.dialogue_history.lock().expect("history mutex");
@@ -405,9 +403,7 @@ impl<O: OcrBackend + Send + Sync> ShiokazeEngine<O> {
                     continue;
                 }
 
-                let rgb_c = rgb_arc.clone();
-                let cont_c = containers_arc.clone();
-                extract_page_contours(&rgb_c, img_w as i32, img_h as i32, &mut ordered, &cont_c);
+                extract_page_contours(rgb, img_w as i32, img_h as i32, &mut ordered, &bubble_containers);
 
                 let page_jps: Vec<String> = ordered.iter().map(|b| b.jp_text.clone()).collect();
                 {

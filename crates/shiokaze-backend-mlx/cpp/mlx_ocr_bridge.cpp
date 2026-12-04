@@ -24,6 +24,8 @@ constexpr int kBosId = 2;
 constexpr int kEosId = 3;
 constexpr float kLengthPenalty = 2.0f;
 constexpr int kNoRepeatNgram = 3;
+constexpr int kMaxBatch = 16;
+constexpr size_t kMlxCacheLimitBytes = 128ULL * 1024 * 1024; // 128 MB
 
 struct LinearW {
     mx::array w_t;
@@ -144,6 +146,7 @@ struct MlxOcrEngine {
     }
 
     static std::unique_ptr<MlxOcrEngine> create(const std::string& model_dir) {
+        mx::set_cache_limit(kMlxCacheLimitBytes);
         auto [raw, _meta] = mx::load_safetensors(model_dir + "/model.safetensors");
 
         mx::array patch_w = mx::astype(
@@ -239,6 +242,7 @@ struct MlxOcrEngine {
                 b.fc1.w_t, b.fc1.b, b.fc2.w_t, b.fc2.b, b.out_ln.w32, b.out_ln.b32});
         }
         mx::eval(std::move(to_eval));
+        raw.clear();
 
         auto eng = std::unique_ptr<MlxOcrEngine>(new MlxOcrEngine{
             std::move(patch_w), std::move(patch_b), std::move(cls_tok), std::move(vit_pos),
@@ -250,6 +254,8 @@ struct MlxOcrEngine {
         });
         eng->init_compiled();
         eng->warmup();
+        mx::synchronize();
+        mx::clear_cache();
         return eng;
     }
 
@@ -370,7 +376,7 @@ struct MlxOcrEngine {
         mx::eval({out[0], out[1]});
     }
 
-    int infer_batch(
+    int infer_subbatch(
         const float* nhwc_data,
         int n,
         int32_t* out_ids,
@@ -379,9 +385,13 @@ struct MlxOcrEngine {
         if (n <= 0) {
             return 0;
         }
-        mx::array pv = mx::astype(
-            mx::array(nhwc_data, {n, 224, 224, 3}, mx::float32), mx::float16);
-        auto ckv = compiled_encode({pv});
+        std::vector<mx::array> ckv;
+        {
+            mx::array pv = mx::astype(
+                mx::array(nhwc_data, {n, 224, 224, 3}, mx::float32), mx::float16);
+            ckv = compiled_encode({pv});
+            mx::eval(ckv);
+        }
 
         mx::array sk0 = mx::zeros({n, kHeads, kMaxLen, kHeadDim}, mx::float16);
         mx::array sv0 = mx::zeros({n, kHeads, kMaxLen, kHeadDim}, mx::float16);
@@ -457,6 +467,8 @@ struct MlxOcrEngine {
             mx::take(ckv[3], g0, 0),
         };
         mx::array cur_tokens = mx::array(next_toks.data(), {static_cast<int>(next_toks.size()), 1}, mx::int32);
+        out0.clear();
+        ckv.clear();
 
         for (int step = 1; step < kMaxLen; ++step) {
             if (active_orig_idx.empty()) {
@@ -600,6 +612,33 @@ struct MlxOcrEngine {
             out_lens[i] = copy_len;
             for (int j = 0; j < copy_len; ++j) {
                 out_ids[i * max_out_len + j] = best->seq[j];
+            }
+        }
+        return 0;
+    }
+
+    int infer_batch(
+        const float* nhwc_data,
+        int n,
+        int32_t* out_ids,
+        int32_t* out_lens,
+        int max_out_len) {
+        if (n <= 0) {
+            return 0;
+        }
+        constexpr size_t kCropFloats = 224ULL * 224ULL * 3ULL;
+        for (int start = 0; start < n; start += kMaxBatch) {
+            const int chunk = std::min(kMaxBatch, n - start);
+            const int rc = infer_subbatch(
+                nhwc_data + static_cast<size_t>(start) * kCropFloats,
+                chunk,
+                out_ids + static_cast<size_t>(start) * static_cast<size_t>(max_out_len),
+                out_lens + start,
+                max_out_len);
+            mx::synchronize();
+            mx::clear_cache();
+            if (rc != 0) {
+                return rc;
             }
         }
         return 0;
